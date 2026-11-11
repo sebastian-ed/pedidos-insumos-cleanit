@@ -1426,6 +1426,21 @@
     if (!allowed.has(S.tab)) S.tab = 'dashboard';
   }
 
+  // PostgREST suele entregar como máximo 1.000 filas por consulta, incluso sin .limit().
+  // Para las proyecciones necesitamos TODOS los pedidos y sus renglones.
+  async function fetchAllAdminRows(table, orderColumn, ascending = true) {
+    const batchSize = 1000, all = [];
+    for (let offset = 0; ; offset += batchSize) {
+      const { data, error } = await S.sb.from(table).select('*')
+        .order(orderColumn, { ascending }).range(offset, offset + batchSize - 1);
+      if (error) throw error;
+      const rows = data || [];
+      all.push(...rows);
+      if (rows.length < batchSize) return { data: all, error: null };
+      if (offset > 200000) throw new Error(`Demasiados registros en ${table}: revisá la paginación.`);
+    }
+  }
+
   async function refreshAdmin(feedback = false) {
     if (S.mode !== 'admin' || !canOperateOrders()) return;
     if (feedback) buttonBusy(E.refreshAdminButton, true, 'Actualizando...');
@@ -1442,8 +1457,8 @@
         S.sb.from('services').select('*').order('name'),
         S.sb.from('materials').select('*').order('category').order('sort_order').order('name'),
         S.sb.rpc('admin_get_service_material_exclusions_v3'),
-        S.sb.from('orders').select('*').order('created_at', { ascending: false }).limit(1000),
-        S.sb.from('order_items').select('*').order('sort_order').order('created_at'),
+        fetchAllAdminRows('orders', 'created_at', false),
+        fetchAllAdminRows('order_items', 'created_at'),
         S.sb.from('profiles').select('*').order('full_name'),
         S.sb.from('order_status_history').select('*').order('changed_at', { ascending: false }).limit(500),
         priceHistoryRequest,
@@ -8233,19 +8248,29 @@
     });
   }
 
+  // Fuente monetaria canónica: orders.total_amount (mismo importe del detalle del pedido).
+  // El desglose por ítem solo se usa para cantidades y distribución por producto;
+  // se prorratea sobre el total real para respetar descuentos/redondeos.
   function consumptionStudioProjectionRows() {
-    const open=consumptionStudioOpenOrders(),orderMap=new Map(open.map((o)=>[o.id,o]));
-    const materialKey=E.consumptionStudioMaterial?.value||'',classification=E.consumptionStudioClassification?.value||'all',seriesMode=E.consumptionStudioTopN?.value||'10',custom=seriesMode==='custom';
+    const open=consumptionStudioOpenOrders(),materialKey=E.consumptionStudioMaterial?.value||'',classification=E.consumptionStudioClassification?.value||'all',seriesMode=E.consumptionStudioTopN?.value||'10',custom=seriesMode==='custom';
+    const itemsByOrder=new Map();
+    (S.orderItems||[]).forEach((item)=>{if(!itemsByOrder.has(item.order_id))itemsByOrder.set(item.order_id,[]);itemsByOrder.get(item.order_id).push(item);});
     const rows=[];
-    (S.orderItems||[]).forEach((item)=>{
-      const order=orderMap.get(item.order_id);if(!order)return;
-      const service=serviceById(order.service_id);const row={
-        consumption_month:`${String(order.created_at||'').slice(0,7)}-01`,service_id:order.service_id,service_name:service?.name||'Servicio',material_id:item.material_id||null,item_name:item.item_name||item.custom_name||'Insumo',item_sku:item.item_sku||item.sku||'',unit:item.unit||'unidad',quantity:number(item.quantity),amount:number(item.line_total)>0?number(item.line_total):roundMoney(number(item.quantity)*number(item.unit_price)),orders:1,order_id:order.id,order_code:order.order_code,status:order.status
-      };
-      const key=consumptionMaterialIdentity(row);if(materialKey&&key!==materialKey)return;
-      if(custom&&!S.consumptionStudioCustomMaterials.has(key))return;
-      if(classification!=='all'&&consumptionItemClassification({materialId:row.material_id,itemName:row.item_name}).key!==classification)return;
-      rows.push(row);
+    open.forEach((order)=>{
+      const service=serviceById(order.service_id),items=itemsByOrder.get(order.id)||[];
+      const gross=items.reduce((sum,item)=>sum+Math.max(0,number(item.line_total)||roundMoney(number(item.quantity)*number(item.unit_price))),0);
+      // Sin ítems: mantenemos igualmente el monto del pedido en la serie del servicio.
+      const source=items.length?items:[{item_name:'Sin detalle de insumos',quantity:0,unit:'unidad',material_id:null,line_total:0}];
+      source.forEach((item,index)=>{
+        const raw=Math.max(0,number(item.line_total)||roundMoney(number(item.quantity)*number(item.unit_price)));
+        const amount=gross>0?number(order.total_amount)*raw/gross:(index===0?number(order.total_amount):0);
+        const row={consumption_month:`${String(order.created_at||'').slice(0,7)}-01`,service_id:order.service_id,service_name:service?.name||'Servicio',material_id:item.material_id||null,item_name:item.item_name||item.custom_name||'Insumo',item_sku:item.item_sku||item.sku||'',unit:item.unit||'unidad',quantity:number(item.quantity),amount,orders:1,order_id:order.id,order_code:order.order_code,status:order.status};
+        const key=consumptionMaterialIdentity(row);
+        if(materialKey&&key!==materialKey)return;
+        if(custom&&!S.consumptionStudioCustomMaterials.has(key))return;
+        if(classification!=='all'&&consumptionItemClassification({materialId:row.material_id,itemName:row.item_name}).key!==classification)return;
+        rows.push(row);
+      });
     });
     return rows;
   }
@@ -8257,10 +8282,28 @@
       if(breakdown==='service'){key=`service:${r.service_id}`;label=r.service_name||'Servicio';meta={type:'service',serviceId:r.service_id};}
       else if(breakdown==='total'){key='total';label=E.consumptionStudioMaterial?.value?(r.item_name||'Insumo'):'Total consolidado';meta={type:'total'};}
       else {const mk=consumptionMaterialIdentity(r);key=`product:${mk}`;label=r.item_name||'Insumo';meta={type:'product',materialKey:mk,unit:r.unit||'unidad',materialId:r.material_id||null};}
-      const s=ensure(key,label,meta),b=s.months.get(month);b.amount+=number(r.amount);b.quantity+=number(r.quantity);b.orderIds.add(r.order_id);
+      const bucket=ensure(key,label,meta).months.get(month);bucket.amount+=number(r.amount);bucket.quantity+=number(r.quantity);bucket.orderIds.add(r.order_id);
     });
+    // Para gasto y cantidad de pedidos por SERVICIO o TOTAL sin filtro de insumos,
+    // calculamos desde la cabecera. Esto evita truncamientos/descuentos o artículos sin cargar.
+    const unfiltered=!E.consumptionStudioMaterial?.value&&(E.consumptionStudioClassification?.value||'all')==='all'&&(E.consumptionStudioTopN?.value||'10')!=='custom';
+    if(unfiltered&&(breakdown==='service'||breakdown==='total')){
+      const orders=consumptionStudioOpenOrders();
+      orders.forEach((o)=>{
+        const month=String(o.created_at||'').slice(0,7);if(!months.includes(month))return;
+        const key=breakdown==='total'?'total':`service:${o.service_id}`;
+        const bucket=ensure(key,breakdown==='total'?'Total consolidado':(serviceById(o.service_id)?.name||'Servicio'),{type:breakdown,serviceId:breakdown==='service'?o.service_id:null}).months.get(month);
+        bucket.amount=0; // Se sustituye el importe derivado de líneas para todo el grupo.
+      });
+      orders.forEach((o)=>{
+        const month=String(o.created_at||'').slice(0,7);if(!months.includes(month))return;
+        const key=breakdown==='total'?'total':`service:${o.service_id}`;
+        const bucket=map.get(key).months.get(month);
+        bucket.amount+=number(o.total_amount);bucket.orderIds.add(o.id);
+      });
+    }
     const byKey=new Map();
-    [...map.values()].forEach((s)=>{const values=months.map((m)=>{const b=s.months.get(m),orders=b?.orderIds?.size||0;return metric.key==='price'?(number(b?.quantity)>0?number(b?.amount)/number(b?.quantity):0):(metric.key==='orders'?orders:number(b?.[metric.key]));});byKey.set(s.key,{...s,values});});
+    [...map.values()].forEach((entry)=>{const values=months.map((m)=>{const b=entry.months.get(m),orders=b?.orderIds?.size||0;return metric.key==='price'?(number(b?.quantity)>0?number(b?.amount)/number(b?.quantity):0):(metric.key==='orders'?orders:number(b?.[metric.key]));});byKey.set(entry.key,{...entry,values});});
     return{rows,byKey,orders:consumptionStudioOpenOrders()};
   }
 
@@ -8435,7 +8478,12 @@
     const openOrders=(S.orders||[]).filter((o)=>o.service_id===serviceId&&['pendiente','preparacion','enviado'].includes(o.status)&&String(o.created_at||'').slice(0,7)===b);
     const byOrder=new Map(openOrders.map((o)=>[o.id,o]));
     const detail=[];
-    (S.orderItems||[]).forEach((item)=>{const order=byOrder.get(item.order_id);if(!order)return;const row={...item,item_name:item.item_name||item.custom_name||'Insumo',amount:number(item.line_total)>0?number(item.line_total):number(item.quantity)*number(item.unit_price)};add(row,b,true);detail.push({...row,order});});
+    // Usar el mismo criterio monetario que el gráfico, incluyendo descuento Naón.
+    const itemsByOrder=new Map();
+    (S.orderItems||[]).forEach((item)=>{if(byOrder.has(item.order_id)){if(!itemsByOrder.has(item.order_id))itemsByOrder.set(item.order_id,[]);itemsByOrder.get(item.order_id).push(item);}});
+    openOrders.forEach((order)=>{const items=itemsByOrder.get(order.id)||[];const gross=items.reduce((sum,item)=>sum+Math.max(0,number(item.line_total)||number(item.quantity)*number(item.unit_price)),0);
+      (items.length?items:[{item_name:'Sin detalle de insumos',quantity:0,unit:'unidad'}]).forEach((item,index)=>{const raw=Math.max(0,number(item.line_total)||number(item.quantity)*number(item.unit_price));const amount=gross>0?number(order.total_amount)*raw/gross:(index===0?number(order.total_amount):0);const row={...item,item_name:item.item_name||item.custom_name||'Insumo',amount};add(row,b,true);detail.push({...row,order});});
+    });
     const rows=[...map.values()].sort((x,y)=>Math.abs(y.bAmount+y.openAmount-y.aAmount)-Math.abs(x.bAmount+x.openAmount-x.aAmount)||x.label.localeCompare(y.label,'es'));
     return{serviceId,a,b,rows,openOrders,detail};
   }
