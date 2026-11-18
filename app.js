@@ -345,6 +345,9 @@
     E.studioInspectorSwap?.addEventListener('click',()=>{const a=E.studioInspectorMonthA.value;E.studioInspectorMonthA.value=E.studioInspectorMonthB.value;E.studioInspectorMonthB.value=a;renderStudioMonthlyInspector();});
     E.studioInspectorExport?.addEventListener('click',exportStudioMonthlyInspectorCsv);
     E.studioRadarSearch?.addEventListener('input',renderStudioRadar);
+    E.studioRadarScenario?.addEventListener('change',renderStudioRadar);
+    E.studioRadarExportXlsx?.addEventListener('click',exportStudioRadarXlsx);
+    E.studioRadarExportPdf?.addEventListener('click',exportStudioRadarPdf);
     E.studioRadarRows?.addEventListener('click',(event)=>{const btn=event.target.closest('[data-studio-audit]');if(!btn)return;E.studioInspectorService.value=btn.dataset.studioAudit;renderStudioMonthlyInspector();E.studioMonthlyInspector?.scrollIntoView({behavior:'smooth',block:'start'});});
     E.consumptionStudioBudgetStatusFilter?.addEventListener('change', renderConsumptionStudioBudgetControl);
     E.consumptionStudioCustomPicker?.addEventListener('click', handleConsumptionStudioCustomPickerClick);
@@ -8483,15 +8486,92 @@
     S.consumptionStudioCharts.ranking=new Chart(E.consumptionStudioRankingChart,{type:'bar',data:{labels:ranked.map((s)=>s.label),datasets:rankDatasets},options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:projectionOn,position:'bottom'},tooltip:{callbacks:{label:(ctx)=>`${ctx.dataset.label}: ${consumptionStudioFormatValue(ctx.raw,metric,ranked[ctx.dataIndex]?.meta.unit||'')}`}}},scales:{x:{beginAtZero:true,ticks:{callback:(v)=>metric.key==='amount'||metric.key==='price'?compactCurrency(v):formatQty(v)}},y:{grid:{display:false}}},onClick:(_,elements)=>{if(!elements.length)return;const target=ranked[elements[0].index];if(breakdown==='service'&&target.meta.serviceId){E.consumptionStudioService.value=target.meta.serviceId;renderConsumptionAnalyticsStudio();}else if(breakdown==='product'&&target.meta.materialKey){E.consumptionStudioMaterial.value=target.meta.materialKey;renderConsumptionAnalyticsStudio();}}}});
   }
 
+  // Una sola fuente de datos para el radar visual y sus dos exportaciones.
+  // Consumo confirmado: fecha contable en consumption_month. Abiertos: creación del pedido.
+  function studioRadarReportData() {
+    const months=consumptionStudioMonthKeys(),monthBefore=months.at(-2),monthNow=months.at(-1);
+    if(!monthBefore||!monthNow)return null;
+    const scenario=E.studioRadarScenario?.value||'total';
+    const map=new Map();
+    const ensure=(id,name)=>{const key=String(id||'sin-servicio');if(!map.has(key))map.set(key,{id:key,name:name||'Servicio sin identificar',before:0,now:0,open:0,openCount:0});return map.get(key);};
+    const source=(S.consumptionStudioServiceRows||[]).length?S.consumptionStudioServiceRows:(S.consumptionStudioRows||[]);
+    source.forEach(r=>{const m=String(r.consumption_month||'').slice(0,7);if(m!==monthBefore&&m!==monthNow)return;ensure(r.service_id,r.service_name)[m===monthBefore?'before':'now']+=number(r.amount);});
+    (S.orders||[]).forEach(o=>{if(!['pendiente','preparacion','enviado'].includes(o.status)||String(o.created_at||'').slice(0,7)!==monthNow)return;const sv=serviceById(o.service_id);const row=ensure(o.service_id,sv?.name);row.open+=number(o.total_amount);row.openCount+=1;});
+    const EPS=.005;
+    const rows=[...map.values()].map(r=>{const current=scenario==='confirmed'?r.now:scenario==='open'?r.open:r.now+r.open;const diff=current-r.before;const direction=diff>EPS?'up':diff< -EPS?'down':'same';const pct=r.before>EPS?diff/r.before:current>EPS?null:0;return {...r,current,diff,direction,pct};}).sort((a,b)=>b.diff-a.diff||a.name.localeCompare(b.name,'es'));
+    const increased=rows.filter(r=>r.direction==='up'),decreased=rows.filter(r=>r.direction==='down'),unchanged=rows.filter(r=>r.direction==='same');
+    const changed=increased.length+decreased.length;
+    const totalBefore=rows.reduce((acc,r)=>acc+r.before,0),totalCurrent=rows.reduce((acc,r)=>acc+r.current,0);
+    return {rows,increased,decreased,unchanged,changed,monthBefore,monthNow,scenario,totalBefore,totalCurrent,totalDelta:totalCurrent-totalBefore,upPct:changed?100*increased.length/changed:0,downPct:changed?100*decreased.length/changed:0};
+  }
+
+  function studioRadarScenarioLabel(scenario) {
+    return scenario==='confirmed'?'Último mes confirmado':scenario==='open'?'Pedidos abiertos del último mes':'Último mes confirmado + pedidos abiertos';
+  }
+
+  function studioRadarPercentLabel(row) {
+    if(row.pct===null)return row.direction==='up'?'Nuevo / sin base':'Sin base';
+    return formatSignedPercent(row.pct*100);
+  }
+
   function renderStudioRadar() {
     if(!E.studioRadarRows||!S.consumptionStudioLoadedKey)return;
-    const months=consumptionStudioMonthKeys(),m1=months.at(-2),m2=months.at(-1);if(!m1||!m2){E.studioRadarRows.innerHTML='<tr><td colspan="7">Se necesitan al menos dos meses.</td></tr>';return;}
-    const map=new Map(),ensure=(id,name)=>{if(!map.has(id))map.set(id,{id,name:name||'Servicio',before:0,now:0,open:0});return map.get(id);};
-    const source=(S.consumptionStudioServiceRows||[]).length?S.consumptionStudioServiceRows:S.consumptionStudioRows;
-    source.forEach((r)=>{const m=String(r.consumption_month||'').slice(0,7);if(![m1,m2].includes(m))return;const item=ensure(r.service_id,r.service_name);item[m===m1?'before':'now']+=number(r.amount);});
-    (S.orders||[]).forEach((o)=>{if(!['pendiente','preparacion','enviado'].includes(o.status)||String(o.created_at||'').slice(0,7)!==m2)return;const service=serviceById(o.service_id);ensure(o.service_id,service?.name).open+=number(o.total_amount);});
-    const search=normalize(E.studioRadarSearch.value||'');const rows=[...map.values()].filter((r)=>!search||normalize(r.name).includes(search)).sort((a,b)=>(b.now+b.open-b.before)-(a.now+a.open-a.before));
-    E.studioRadarRows.innerHTML=rows.map((r)=>{const d=r.now+r.open-r.before,p=r.before>0?d/r.before*100:null;return `<tr><td><strong>${eh(r.name)}</strong></td><td>${eh(formatCurrency(r.before))}</td><td>${eh(formatCurrency(r.now))}</td><td>${eh(formatCurrency(r.open))}</td><td><strong>${eh(formatCurrency(r.now+r.open))}</strong></td><td class="${d>0?'studio-inspector-up':d<0?'studio-inspector-down':''}">${eh(formatCurrency(d))}${p===null?'<small class="d-block text-secondary">Sin base</small>':`<small class="d-block">${eh(formatSignedPercent(p))}</small>`}</td><td><button type="button" class="btn btn-sm btn-outline-primary" data-studio-audit="${ea(r.id)}">Auditar</button></td></tr>`;}).join('')||'<tr><td colspan="7" class="text-center text-secondary py-4">Sin servicios para este filtro.</td></tr>';
+    const data=studioRadarReportData();
+    if(!data){E.studioRadarRows.innerHTML='<tr><td colspan="7">Se necesitan al menos dos meses.</td></tr>';return;}
+    const {rows,increased,decreased,unchanged,changed,upPct,downPct,scenario}=data;
+    const kpis=document.getElementById('studioRadarKpis');
+    if(kpis) kpis.innerHTML=`<div class="studio-radar-kpi is-up"><small>Aumentaron</small><strong>${increased.length}</strong><span>${formatPercent(upPct)} de los que cambiaron</span></div><div class="studio-radar-kpi is-down"><small>Disminuyeron</small><strong>${decreased.length}</strong><span>${formatPercent(downPct)} de los que cambiaron</span></div><div class="studio-radar-kpi"><small>Sin variación</small><strong>${unchanged.length}</strong><span>Fuera del denominador</span></div><div class="studio-radar-kpi"><small>Con cambios</small><strong>${changed}</strong><span>Sobre ${rows.length} servicios listados</span></div>`;
+    const bar=document.getElementById('studioRadarDistributionBar');if(bar){bar.innerHTML=changed?`<span style="width:${upPct}%" class="radar-bar-up"></span><span style="width:${downPct}%" class="radar-bar-down"></span>`:'<span class="radar-bar-none" style="width:100%"></span>';bar.setAttribute('aria-label',`${formatPercent(upPct)} aumentaron y ${formatPercent(downPct)} disminuyeron, sobre ${changed} servicios con variación`);}
+    const caption=document.getElementById('studioRadarDistributionCaption');if(caption)caption.textContent=`${increased.length} aumentaron (${formatPercent(upPct)}) · ${decreased.length} disminuyeron (${formatPercent(downPct)}) · ${unchanged.length} sin cambios. Base: ${changed} servicios con variaciones; ${studioRadarScenarioLabel(scenario).toLowerCase()}.`;
+    const deltaLabel=document.getElementById('studioRadarDeltaLabel');if(deltaLabel)deltaLabel.textContent=scenario==='confirmed'?'Δ confirmado':scenario==='open'?'Δ abiertos':'Δ escenario';
+    const search=normalize(E.studioRadarSearch?.value||'');const visible=rows.filter(r=>!search||normalize(r.name).includes(search));
+    E.studioRadarRows.innerHTML=visible.map(r=>`<tr><td><strong>${eh(r.name)}</strong></td><td>${eh(formatCurrency(r.before))}</td><td>${eh(formatCurrency(r.now))}</td><td>${eh(formatCurrency(r.open))}</td><td><strong>${eh(formatCurrency(r.now+r.open))}</strong></td><td class="${r.direction==='up'?'studio-inspector-up':r.direction==='down'?'studio-inspector-down':''}">${eh(formatCurrency(r.diff))}<small class="d-block">${eh(studioRadarPercentLabel(r))}</small></td><td><button type="button" class="btn btn-sm btn-outline-primary" data-studio-audit="${ea(r.id)}">Auditar</button></td></tr>`).join('')||'<tr><td colspan="7" class="text-center text-secondary py-4">Sin servicios para este filtro.</td></tr>';
+  }
+
+  function exportStudioRadarXlsx() {
+    if(!window.XLSX)return toast('No se pudo cargar el generador de Excel.','error');
+    const d=studioRadarReportData();if(!d)return toast('Seleccioná al menos dos meses.','error');
+    try{
+      const wb=XLSX.utils.book_new(),records=[['Servicio',`Mes anterior ${d.monthBefore}`,`${studioRadarScenarioLabel(d.scenario)} ${d.monthNow}`,'Variación porcentual']];
+      d.rows.forEach(r=>records.push([r.name,r.before,r.current,r.pct]));
+      const ws=XLSX.utils.aoa_to_sheet(records);ws['!cols']=[{wch:52},{wch:25},{wch:38},{wch:24}];ws['!autofilter']={ref:ws['!ref']};
+      for(let i=2;i<=records.length;i++){
+        ['B','C'].forEach(c=>{const cell=ws[`${c}${i}`];if(cell){cell.t='n';cell.z='"$" #,##0.00;[Red]("$" #,##0.00)';}});
+        const pct=ws[`D${i}`];if(pct&&typeof pct.v==='number'){pct.t='n';pct.z='+0.0%;-0.0%;0.0%';}
+      }
+      XLSX.utils.book_append_sheet(wb,ws,'Comparación servicios');
+      const summary=XLSX.utils.aoa_to_sheet([['Indicador','Valor'],['Servicios listados',d.rows.length],['Servicios con variación',d.changed],['Aumentaron',d.increased.length],['Disminuyeron',d.decreased.length],['Sin variación',d.unchanged.length],['Porcentaje que aumentaron',d.upPct/100],['Porcentaje que disminuyeron',d.downPct/100],['Total mes anterior',d.totalBefore],['Total escenario seleccionado',d.totalCurrent],['Diferencia monetaria',d.totalDelta]]);
+      summary['!cols']=[{wch:38},{wch:24}];['B7','B8'].forEach(k=>summary[k].z='0.00%');['B9','B10','B11'].forEach(k=>summary[k].z='"$" #,##0.00');XLSX.utils.book_append_sheet(wb,summary,'Resumen numérico');
+      XLSX.writeFile(wb,`Radar_Servicios_CleanIt_${d.monthBefore}_${d.monthNow}_${d.scenario}.xlsx`);toast('Excel numérico del radar generado.','success');
+    }catch(error){console.error(error);toast(error.message||'Error al generar el Excel del radar.','error');}
+  }
+
+  function exportStudioRadarPdf() {
+    if(!window.jspdf?.jsPDF)return toast('No se pudo cargar el generador de PDF.','error');
+    const d=studioRadarReportData();if(!d)return toast('Seleccioná al menos dos meses.','error');
+    try{
+      const {jsPDF}=window.jspdf,doc=new jsPDF({orientation:'landscape',unit:'mm',format:'a4',compress:true});const W=297,H=210,L=12,R=285;let y=14;
+      const font=(size=9,bold=false)=>{doc.setFont('helvetica',bold?'bold':'normal');doc.setFontSize(size);};
+      const print=(s,x,yy,align)=>doc.text(pdfSafeText(String(s)),x,yy,align?{align}:undefined);
+      const newPage=()=>{doc.addPage();y=14;};const enough=(h)=>{if(y+h>197)newPage();};
+      doc.setFillColor(15,49,100);doc.rect(0,0,W,27,'F');doc.setTextColor(255);font(16,true);print('RADAR DE EVOLUCION DE SERVICIOS',L,12);font(9);print(`Clean It  |  ${d.monthBefore} vs ${d.monthNow}  |  ${studioRadarScenarioLabel(d.scenario)}`,L,20);doc.setTextColor(25);y=35;
+      font(10,true);print('RESUMEN CUANTITATIVO',L,y);y+=7;
+      const cards=[['Aumentaron',d.increased.length,formatPercent(d.upPct)],['Disminuyeron',d.decreased.length,formatPercent(d.downPct)],['Sin variacion',d.unchanged.length,'Excluidos'],['Con cambios',d.changed,`de ${d.rows.length} listados`]];
+      cards.forEach((c,i)=>{const x=L+i*70;doc.setFillColor(246,248,252);doc.roundedRect(x,y,65,23,2,2,'F');font(8);print(c[0],x+4,y+6);font(15,true);print(String(c[1]),x+4,y+14);font(8);print(c[2],x+31,y+14);});y+=30;
+      doc.setFillColor(230,233,239);doc.roundedRect(L,y,R-L,6,1.5,1.5,'F');if(d.changed){doc.setFillColor(33,150,83);doc.roundedRect(L,y,(R-L)*d.upPct/100,6,1,1,'F');doc.setFillColor(205,69,69);doc.rect(L+(R-L)*d.upPct/100,y,(R-L)*d.downPct/100,6,'F');}y+=12;
+      font(8);print(`Base: ${d.changed} servicios con cambios. Los ${d.unchanged.length} sin variacion no integran el denominador.`,L,y);y+=7;
+      print(`Gasto mes anterior: ${formatCurrency(d.totalBefore)}    |    Escenario evaluado: ${formatCurrency(d.totalCurrent)}    |    Diferencia: ${formatCurrency(d.totalDelta)}`,L,y);y+=11;
+      font(10,true);print('LECTURA CUALITATIVA',L,y);y+=6;
+      const topUp=[...d.increased].sort((a,b)=>b.diff-a.diff).slice(0,3);const topDown=[...d.decreased].sort((a,b)=>a.diff-b.diff).slice(0,3);
+      const notes=[`En el escenario seleccionado, ${d.increased.length} servicios aumentaron y ${d.decreased.length} disminuyeron. Se registraron ${d.unchanged.length} sin variacion, incluidos los que no tienen actividad en ambos meses.`,topUp.length?`Mayores aumentos absolutos: ${topUp.map(r=>`${r.name} (${formatCurrency(r.diff)})`).join('; ')}.`:'No se registraron aumentos monetarios.',topDown.length?`Mayores disminuciones absolutas: ${topDown.map(r=>`${r.name} (${formatCurrency(r.diff)})`).join('; ')}.`:'No se registraron disminuciones monetarias.',d.scenario!=='confirmed'?'Los pedidos abiertos son compromisos proyectados, no consumos ejecutados. Un aumento no implica necesariamente desperdicio: verificar necesidad, volumen e historico antes de intervenir.':'La comparacion considera solo consumo confirmado; la ausencia de pedidos en el ultimo mes puede explicar bajas que no representan una mejora estructural.'];
+      notes.forEach(note=>{const lines=doc.splitTextToSize(pdfSafeText(note),R-L-6);enough(lines.length*4+3);font(8);doc.text(lines,L+2,y);y+=lines.length*4+3;});y+=6;
+      enough(17);font(10,true);print('DETALLE COMPLETO POR SERVICIO',L,y);y+=6;
+      const widths=[95,40,48,38,40],starts=[L,L+95,L+135,L+183,L+221];
+      const head=()=>{doc.setFillColor(235,241,250);doc.rect(L,y,R-L,8,'F');font(7,true);['Servicio','Mes anterior','Escenario actual','Diferencia $','Variacion %'].forEach((s,i)=>print(s,starts[i]+2,y+5));y+=8;};head();
+      d.rows.forEach(r=>{const name=doc.splitTextToSize(pdfSafeText(r.name),90).slice(0,2),rh=Math.max(7,name.length*3.3+2);if(y+rh>197){newPage();head();}font(7);doc.text(name,starts[0]+2,y+4);print(formatCurrency(r.before),starts[1]+2,y+4);print(formatCurrency(r.current),starts[2]+2,y+4);print(formatCurrency(r.diff),starts[3]+2,y+4);print(studioRadarPercentLabel(r),starts[4]+2,y+4);doc.setDrawColor(232);doc.line(L,y+rh,R,y+rh);y+=rh;});
+      const totalPages=doc.internal.getNumberOfPages();for(let pg=1;pg<=totalPages;pg++){doc.setPage(pg);font(7);doc.setTextColor(115);print(`Clean It · Radar de servicios · ${d.monthBefore} / ${d.monthNow}`,L,204);doc.text(`Pagina ${pg} de ${totalPages}`,R,204,{align:'right'});}
+      doc.save(`Radar_Servicios_CleanIt_${d.monthBefore}_${d.monthNow}_${d.scenario}.pdf`);toast('Informe PDF del radar generado.','success');
+    }catch(error){console.error(error);toast(error.message||'Error al generar el PDF del radar.','error');}
   }
 
   // Auditoría de variaciones: consumo confirmado consolidado y pedidos aún abiertos.

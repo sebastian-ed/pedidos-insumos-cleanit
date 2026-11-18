@@ -455,3 +455,6 @@
   #consumptionAuditModal .modal-header {padding: 12px 14px;}
   #consumptionAuditModal .modal-body {padding: 12px 14px;}
 }
+
+/* V12 - Radar de variaciones mensual */
+.studio-radar-controls select{min-width:275px;max-width:340px}.studio-radar-controls button{min-height:34px}.studio-radar-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.studio-radar-kpi{background:#f5f8fc;border:1px solid #e1e8f1;border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:3px}.studio-radar-kpi small{color:#5b6b80;font-size:12px}.studio-radar-kpi strong{font-size:24px;color:#1d334e;line-height:1.2}.studio-radar-kpi span{color:#66768b;font-size:11px}.studio-radar-kpi.is-up strong{color:#11844e}.studio-radar-kpi.is-down strong{color:#c34444}.studio-radar-distribution-bar{height:14px;border-radius:20px;overflow:hidden;display:flex;background:#e5eaf0}.radar-bar-up{display:block;background:#159457}.radar-bar-down{display:block;background:#d94d50}.radar-bar-none{display:block;background:#dfe5ed}@media(max-width:850px){.studio-radar-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.studio-radar-controls select{min-width:220px}}@media(max-width:450px){.studio-radar-kpi-grid{grid-template-columns:1fr 1fr}.studio-radar-kpi{padding:9px}.studio-radar-kpi strong{font-size:21px}}
