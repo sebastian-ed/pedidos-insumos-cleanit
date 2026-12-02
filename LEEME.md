@@ -1,3 +1,12 @@
+
+## V13 — Facturación, IVA y período contable
+
+Antes de publicar esta versión ejecutá una vez `actualizar-facturacion-periodos-iva.sql` en **Supabase > SQL Editor**. Agrega únicamente dos campos en `orders` y dos funciones administrativas; no borra pedidos ni recalcula consumos.
+
+El `total_amount` del pedido sigue siendo el **subtotal sin IVA** y continúa siendo la única base para los controles del 5% y 7%. El IVA 21% se calcula sólo para visualización, previsión de pagos y conciliación.
+
+El nuevo **mes imputado** es independiente de `created_at`. La referencia de precios históricos de Facturación se guarda aparte y sólo modifica la comparación factura vs. pedido; no cambia el catálogo ni los importes operativos originales.
+
 # Pedidos Clean It — inteligencia avanzada de consumos
 
 ## Qué incorpora

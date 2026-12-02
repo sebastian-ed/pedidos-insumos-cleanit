@@ -21,6 +21,7 @@
   const ROLE_LABELS = { admin: 'Administrador', supplier: 'Proveedor', operator: 'Supervisor' };
   const FULL_ADMIN_ROLE = 'admin';
   const NAON_DISCOUNT_PERCENT = 7;
+  const DEFAULT_VAT_PERCENT = 21;
   const INVOICE_AI_FUNCTION = 'analyze-invoice';
 
   const STATUS_OPTIONS = Object.entries(STATUS_LABELS)
@@ -118,6 +119,8 @@
     invoiceVatDefaultRate: 21,
     invoiceVatBatchRows: [],
     invoiceVatBatchLoaded: false,
+    invoiceSelected: new Set(),
+    invoicePriceReferenceDraft: null,
     orderPdfSelected: new Set(),
     orderStatusTimelineByOrder: new Map()
   };
@@ -256,7 +259,11 @@
     E.ordersServiceFilter.addEventListener('change', renderOrders);
     E.ordersStatusFilter.addEventListener('change', renderOrders);
     E.ordersPriorityFilter.addEventListener('change', renderOrders);
+    E.ordersAccountingFilter.addEventListener('change', renderOrders);
+    E.ordersAssignPeriod.addEventListener('change', () => renderOrdersPdfToolbar());
     E.ordersTableBody.addEventListener('change', handleOrderPdfSelectionChange);
+    E.assignOrdersPeriodButton.addEventListener('click', assignSelectedOrdersAccountingPeriod);
+    E.clearOrdersPeriodButton.addEventListener('click', clearSelectedOrdersAccountingPeriod);
     E.ordersPdfSelectAll.addEventListener('change', toggleVisibleOrderPdfSelections);
     E.generateOrdersPdfButton.addEventListener('click', generateSelectedOrdersPdf);
     E.copyOrdersSelectionTotalButton.addEventListener('click', copyOrdersSelectionTotal);
@@ -279,6 +286,10 @@
     E.invoicePdfInput.addEventListener('change', () => processInvoiceFiles(E.invoicePdfInput.files || []));
     E.invoiceSearch.addEventListener('input', renderInvoices);
     E.invoiceStatusFilter.addEventListener('change', renderInvoices);
+    E.invoiceTableBody.addEventListener('change', handleInvoiceSelectionChange);
+    E.invoiceSelectAll.addEventListener('change', toggleVisibleInvoiceSelections);
+    E.deleteSelectedInvoicesButton.addEventListener('click', deleteSelectedInvoices);
+    E.clearInvoiceSelectionButton.addEventListener('click', clearInvoiceSelection);
     E.openInvoiceVatReconciliationButton.addEventListener('click', openInvoiceVatReconciliation);
     E.invoiceVatGrossInput.addEventListener('input', renderInvoiceVatCalculator);
     E.invoiceVatRateInput.addEventListener('input', renderInvoiceVatCalculator);
@@ -311,6 +322,11 @@
     E.invoiceReadingItems.addEventListener('input', handleInvoiceReadingInput);
     E.invoiceReadingTotal.addEventListener('input', () => { S.invoiceReadingTotalDraft = E.invoiceReadingTotal.value; });
     E.invoiceReadingItems.addEventListener('click', handleInvoiceReadingClick);
+    E.invoicePriceReferencePickButton.addEventListener('click', () => E.invoicePriceReferenceFile.click());
+    E.invoicePriceReferenceFile.addEventListener('change', handleInvoicePriceReferenceFile);
+    E.invoicePriceReferenceApplyButton.addEventListener('click', applyInvoicePriceReferenceDraft);
+    E.invoicePriceReferenceCancelButton.addEventListener('click', clearInvoicePriceReferenceDraft);
+    E.invoicePriceReferenceClearButton.addEventListener('click', clearInvoiceOrderPriceReference);
     E.invoiceDetailModal.addEventListener('hidden.bs.modal', resetInvoiceDetailState);
     E.consumptionPeriodMode.addEventListener('change', handleConsumptionPeriodModeChange);
     E.consumptionMonth.addEventListener('change', () => loadConsumptionReport(true));
@@ -1534,6 +1550,13 @@
     E.ordersServiceFilter.innerHTML = options;
     if (S.services.some((service) => service.id === activeValue)) E.ordersServiceFilter.value = activeValue;
 
+    const activeAccountingPeriod = E.ordersAccountingFilter?.value || '';
+    if (E.ordersAccountingFilter) {
+      const periods = [...new Set(S.orders.map((order) => orderAccountingPeriodKey(order)).filter(Boolean))].sort().reverse();
+      E.ordersAccountingFilter.innerHTML = '<option value="">Todos los meses imputados</option><option value="__none__">Sin mes asignado</option>' + periods.map((period) => `<option value="${ea(period)}">${eh(formatAccountingPeriod(period))}</option>`).join('');
+      if (activeAccountingPeriod === '__none__' || periods.includes(activeAccountingPeriod)) E.ordersAccountingFilter.value = activeAccountingPeriod;
+    }
+
     const currentConsumptionService = E.consumptionServiceFilter?.value || '';
     if (E.consumptionServiceFilter) {
       E.consumptionServiceFilter.innerHTML = options;
@@ -1620,6 +1643,7 @@
     const serviceId = E.ordersServiceFilter.value;
     const status = E.ordersStatusFilter.value;
     const priority = E.ordersPriorityFilter.value;
+    const accountingPeriod = E.ordersAccountingFilter?.value || '';
 
     return S.orders.filter((order) => {
       const service = serviceById(order.service_id);
@@ -1627,7 +1651,8 @@
       return (!query || haystack.includes(query)) &&
         (!serviceId || order.service_id === serviceId) &&
         (!status || order.status === status) &&
-        (!priority || order.priority === priority);
+        (!priority || order.priority === priority) &&
+        (!accountingPeriod || (accountingPeriod === '__none__' ? !orderAccountingPeriodKey(order) : orderAccountingPeriodKey(order) === accountingPeriod));
     });
   }
 
@@ -1642,10 +1667,10 @@
       const selected = S.orderPdfSelected.has(order.id);
       return `<tr class="${order.priority === 'urgente' && !['entregado', 'cancelado'].includes(order.status) ? 'order-row-urgent ' : ''}${selected ? 'order-row-pdf-selected' : ''}">
         <td class="orders-pdf-check-col"><input class="form-check-input order-pdf-checkbox" type="checkbox" data-order-pdf-select="${ea(order.id)}" ${selected ? 'checked' : ''} aria-label="Seleccionar ${ea(order.order_code)}"></td>
-        <td><div class="order-code">${eh(order.order_code)}</div><div class="order-date">${dtf.format(new Date(order.created_at))}</div></td>
+        <td><div class="order-code">${eh(order.order_code)}</div><div class="order-date">Creado: ${dtf.format(new Date(order.created_at))}</div><div class="order-accounting-badge ${orderAccountingPeriodKey(order) ? '' : 'is-empty'}">${eh(orderAccountingPeriodKey(order) ? `Mes: ${formatAccountingPeriod(orderAccountingPeriodKey(order))}` : 'Mes: sin asignar')}</div></td>
         <td><div class="order-service">${eh(service?.name || 'Servicio eliminado')}</div><div class="table-subtitle">${eh(service?.address || '')}</div></td>
         <td>${eh(order.reporter_name)}</td>
-        <td><strong>${order.total_items}</strong> insumos<div class="order-content-summary">${formatQty(order.total_units)} unidades · ${formatCurrency(order.total_amount)}</div>${orderBillingReferenceBadge(order)}${budgetBadge(order)}${orderBudgetMiniProgress(order)}</td>
+        <td><strong>${order.total_items}</strong> insumos<div class="order-content-summary">${formatQty(order.total_units)} unidades · Subtotal ${formatCurrency(order.total_amount)}</div><div class="order-vat-summary"><span>IVA 21%: ${eh(formatCurrency(vatAmount(order.total_amount)))}</span><strong>Total c/IVA: ${eh(formatCurrency(totalWithVat(order.total_amount)))}</strong></div>${orderBillingReferenceBadge(order)}${budgetBadge(order)}${orderBudgetMiniProgress(order)}</td>
         <td><span class="priority-badge ${ea(order.priority)}">${eh(PRIORITY_LABELS[order.priority] || order.priority)}</span></td>
         <td><span class="status-badge ${ea(order.status)}">${eh(STATUS_LABELS[order.status] || order.status)}</span></td>
         <td><div class="action-group"><button class="btn btn-outline-primary" type="button" title="Ver pedido" data-order-open="${ea(order.id)}"><i class="bi bi-eye"></i></button><button class="btn btn-outline-secondary" type="button" title="Copiar" data-order-copy="${ea(order.id)}"><i class="bi bi-copy"></i></button>${isFullAdmin() ? `<button class="btn btn-outline-danger" type="button" title="Eliminar" data-order-delete="${ea(order.id)}"><i class="bi bi-trash3"></i></button>` : ''}</div></td>
@@ -1660,11 +1685,18 @@
     const selectedOrders = S.orders.filter((order) => S.orderPdfSelected.has(order.id));
     const selectedCount = selectedOrders.length;
     const selectedTotal = selectedOrders.reduce((sum, order) => sum + number(order.total_amount), 0);
+    const selectedVat = vatAmount(selectedTotal);
+    const selectedGross = totalWithVat(selectedTotal);
     const cancelled = selectedOrders.filter((order) => order.status === 'cancelado');
     E.ordersPdfToolbar.classList.remove('d-none');
+    if (E.ordersPeriodAssignment) E.ordersPeriodAssignment.classList.toggle('d-none', !isFullAdmin());
     E.ordersPdfSelectedCount.textContent = String(selectedCount);
     E.ordersSelectionCount.textContent = String(selectedCount);
     E.ordersSelectionTotal.textContent = formatCurrency(selectedTotal);
+    E.ordersSelectionVat.textContent = formatCurrency(selectedVat);
+    E.ordersSelectionTotalWithVat.textContent = formatCurrency(selectedGross);
+    E.assignOrdersPeriodButton.disabled = selectedCount === 0 || !E.ordersAssignPeriod.value;
+    E.clearOrdersPeriodButton.disabled = selectedCount === 0;
     E.ordersSelectionCancelled.classList.toggle('d-none', cancelled.length === 0);
     E.ordersSelectionCancelled.textContent = cancelled.length
       ? `${cancelled.length} ${cancelled.length === 1 ? 'pedido cancelado incluido' : 'pedidos cancelados incluidos'} en la selección.`
@@ -1681,6 +1713,54 @@
     E.ordersPdfSelectAll.checked = visibleIds.length > 0 && visibleSelected === visibleIds.length;
     E.ordersPdfSelectAll.indeterminate = visibleSelected > 0 && visibleSelected < visibleIds.length;
     E.ordersPdfSelectAll.disabled = visibleIds.length === 0;
+  }
+
+  function orderAccountingPeriodKey(order) {
+    const value = String(order?.accounting_period || '').trim();
+    return /^\d{4}-\d{2}/.test(value) ? value.slice(0, 7) : '';
+  }
+
+  function formatAccountingPeriod(value) {
+    const match = String(value || '').match(/^(\d{4})-(\d{2})/);
+    if (!match) return 'Sin asignar';
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, 1);
+    const text = new Intl.DateTimeFormat('es-AR', { month: 'long', year: 'numeric' }).format(date);
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  async function setSelectedOrdersAccountingPeriod(period) {
+    if (!isFullAdmin()) return;
+    const ids = [...S.orderPdfSelected];
+    if (!ids.length) return toast('Seleccioná al menos un pedido.', 'error');
+    buttonBusy(E.assignOrdersPeriodButton, true, 'Guardando...');
+    try {
+      const { error } = await S.sb.rpc('admin_set_orders_accounting_period', {
+        p_order_ids: ids,
+        p_period: period ? `${period}-01` : null
+      });
+      if (error) throw error;
+      await refreshAdmin(false);
+      toast(period ? `${ids.length} pedido${ids.length === 1 ? '' : 's'} imputado${ids.length === 1 ? '' : 's'} a ${formatAccountingPeriod(period)}.` : `Mes contable quitado de ${ids.length} pedido${ids.length === 1 ? '' : 's'}.`, 'success');
+    } catch (error) {
+      console.error(error);
+      const message = String(error?.message || '');
+      toast(message.includes('admin_set_orders_accounting_period') || message.includes('schema cache') ? 'Falta ejecutar actualizar-facturacion-periodos-iva.sql en Supabase.' : (message || 'No se pudo asignar el mes.'), 'error');
+    } finally {
+      buttonBusy(E.assignOrdersPeriodButton, false);
+      renderOrdersPdfToolbar();
+    }
+  }
+
+  function assignSelectedOrdersAccountingPeriod() {
+    const period = E.ordersAssignPeriod.value;
+    if (!period) return toast('Elegí el mes al que corresponden los pedidos.', 'error');
+    setSelectedOrdersAccountingPeriod(period);
+  }
+
+  function clearSelectedOrdersAccountingPeriod() {
+    if (!S.orderPdfSelected.size) return;
+    if (!confirm('¿Quitar el mes imputado de los pedidos seleccionados? La fecha de creación no se modifica.')) return;
+    setSelectedOrdersAccountingPeriod(null);
   }
 
   function handleOrderPdfSelectionChange(event) {
@@ -1715,8 +1795,10 @@
     const total = selected.reduce((sum, order) => sum + number(order.total_amount), 0);
     const lines = [
       `PEDIDOS SELECCIONADOS: ${selected.length}`,
-      ...selected.map((order) => `${order.order_code} · ${serviceById(order.service_id)?.name || 'Servicio'} · ${formatCurrency(order.total_amount)}`),
-      `TOTAL: ${formatCurrency(total)}`
+      ...selected.map((order) => `${order.order_code} · ${serviceById(order.service_id)?.name || 'Servicio'} · ${orderAccountingPeriodKey(order) ? formatAccountingPeriod(orderAccountingPeriodKey(order)) : 'Sin mes'} · Subtotal ${formatCurrency(order.total_amount)} · Total c/IVA ${formatCurrency(totalWithVat(order.total_amount))}`),
+      `SUBTOTAL: ${formatCurrency(total)}`,
+      `IVA 21%: ${formatCurrency(vatAmount(total))}`,
+      `TOTAL CON IVA: ${formatCurrency(totalWithVat(total))}`
     ];
     copyText(lines.join('\n'));
   }
@@ -2066,6 +2148,7 @@
       ['Operario responsable', order.reporter_name],
       ['Cargado por', creator?.full_name || creator?.email || 'Usuario no disponible'],
       ['Fecha de creación', dtf.format(new Date(order.created_at))],
+      ['Mes imputado', orderAccountingPeriodKey(order) ? formatAccountingPeriod(orderAccountingPeriodKey(order)) : 'Sin asignar'],
       ['Prioridad', PRIORITY_LABELS[order.priority] || order.priority],
       ['Estado', STATUS_LABELS[order.status] || order.status],
       ['Último cambio de estado', dtf.format(new Date(latestStatusDate))],
@@ -2076,7 +2159,9 @@
       detailMeta.push(['Subtotal sin descuento', formatCurrency(order.gross_total_amount || order.total_amount)]);
       detailMeta.push([`Descuento Naón (${formatPercent(order.discount_percent_snapshot || NAON_DISCOUNT_PERCENT)})`, `− ${formatCurrency(order.discount_amount)}`]);
     }
-    detailMeta.push(['Total', formatCurrency(order.total_amount)]);
+    detailMeta.push(['Subtotal pedido', formatCurrency(order.total_amount)]);
+    detailMeta.push(['IVA 21%', formatCurrency(vatAmount(order.total_amount))]);
+    detailMeta.push(['Total con IVA', formatCurrency(totalWithVat(order.total_amount))]);
     renderOrderBillingReferenceAlert(order);
     E.orderDetailBudgetOverview.innerHTML = orderBudgetOverview(order);
     E.orderDetailMeta.innerHTML = detailMeta.map(([label, value]) => `<div class="order-meta-card"><div class="order-meta-label">${eh(label)}</div><div class="order-meta-value">${eh(value)}</div></div>`).join('');
@@ -2512,6 +2597,7 @@
       service?.frequency ? `Frecuencia: ${service.frequency}` : `Frecuencia: No informada`,
       `Operario responsable: ${order.reporter_name}`,
       `Fecha: ${dtf.format(new Date(order.created_at))}`,
+      `Mes imputado: ${orderAccountingPeriodKey(order) ? formatAccountingPeriod(orderAccountingPeriodKey(order)) : 'Sin asignar'}`,
       `Prioridad: ${PRIORITY_LABELS[order.priority] || order.priority}`,
       `Estado: ${STATUS_LABELS[order.status] || order.status}`,
       `Modalidad: ${order.pickup_at_naon === true ? `Retiro en Naón (${formatPercent(order.discount_percent_snapshot || NAON_DISCOUNT_PERCENT)} de descuento)` : (order.pickup_at_naon === false ? 'Entrega directa al servicio (sin descuento)' : 'Pendiente de definir')}`,
@@ -2529,7 +2615,9 @@
       lines.push('', `SUBTOTAL SIN DESCUENTO: ${formatCurrency(order.gross_total_amount || order.total_amount)}`);
       lines.push(`DESCUENTO NAÓN (${formatPercent(order.discount_percent_snapshot || NAON_DISCOUNT_PERCENT)}): − ${formatCurrency(order.discount_amount)}`);
     }
-    lines.push('', `TOTAL: ${formatCurrency(order.total_amount)}`);
+    lines.push('', `SUBTOTAL PEDIDO: ${formatCurrency(order.total_amount)}`);
+    lines.push(`IVA 21%: ${formatCurrency(vatAmount(order.total_amount))}`);
+    lines.push(`TOTAL CON IVA: ${formatCurrency(totalWithVat(order.total_amount))}`);
     if (number(order.monthly_billing_snapshot) > 0) {
       lines.push(`Tope ${formatPercent(order.budget_limit_percent_snapshot)}: ${formatCurrency(order.budget_limit_amount_snapshot)}`);
       lines.push(`Control: ${budgetStatusText(order.budget_status)}`);
@@ -2607,7 +2695,8 @@
     const orders = [...S.orders].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
     select.innerHTML = `<option value="">Sin pedido</option>${orders.map((order) => {
       const service = serviceById(order.service_id);
-      const label = `${order.order_code} · ${service?.name || 'Servicio'} · ${formatCurrency(order.total_amount)}`;
+      const comparable = invoiceComparisonOrderTotal(order);
+      const label = `${order.order_code} · ${service?.name || 'Servicio'} · Subtotal ${formatCurrency(comparable)} · c/IVA ${formatCurrency(totalWithVat(comparable))}`;
       return `<option value="${ea(order.id)}">${eh(label)}</option>`;
     }).join('')}`;
     select.value = selectedId || '';
@@ -2620,13 +2709,14 @@
     const net = gross == null ? null : (rate > 0 ? gross / (1 + rate / 100) : gross);
     const vat = gross == null || net == null ? null : gross - net;
     const order = S.orders.find((item) => item.id === E.invoiceVatCalculatorOrderSelect.value) || null;
-    const compare = order && net != null ? invoiceVatDifferenceStatus(number(order.total_amount), net) : { status: 'partial', diff: null };
+    const orderAmount = order ? invoiceComparisonOrderTotal(order) : null;
+    const compare = order && net != null ? invoiceVatDifferenceStatus(orderAmount, net) : { status: 'partial', diff: null };
     const diffText = compare.diff == null ? '—' : `${compare.diff > 0 ? '+' : ''}${formatCurrency(compare.diff)}`;
     E.invoiceVatCalculatorResults.innerHTML = `
       <div class="invoice-vat-result-card"><span>Con IVA</span><strong>${gross == null ? '—' : eh(formatCurrency(gross))}</strong></div>
       <div class="invoice-vat-result-card is-primary"><span>Sin IVA</span><strong>${net == null ? '—' : eh(formatCurrency(net))}</strong><small>Base comparable con el pedido</small></div>
       <div class="invoice-vat-result-card"><span>IVA incluido</span><strong>${vat == null ? '—' : eh(formatCurrency(vat))}</strong><small>${eh(formatPercent(rate))}</small></div>
-      <div class="invoice-vat-result-card ${compare.status === 'ok' ? 'is-success' : (compare.status === 'partial' ? '' : 'is-danger')}"><span>${order ? `Pedido ${eh(order.order_code)}` : 'Comparación'}</span><strong>${order ? eh(formatCurrency(order.total_amount)) : 'Elegí un pedido'}</strong><small>${order && net != null ? `Diferencia: ${eh(diffText)}${number(order.total_amount) > 0 ? ` · ${eh(((compare.diff / number(order.total_amount)) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%` : ''}` : 'Opcional'}</small>${order && net != null ? `<div class="mt-2">${invoiceVatStatusBadge(compare)}</div>` : ''}</div>`;
+      <div class="invoice-vat-result-card ${compare.status === 'ok' ? 'is-success' : (compare.status === 'partial' ? '' : 'is-danger')}"><span>${order ? `Pedido ${eh(order.order_code)}` : 'Comparación'}</span><strong>${order ? eh(formatCurrency(orderAmount)) : 'Elegí un pedido'}</strong>${order ? `<small>Total c/IVA: ${eh(formatCurrency(totalWithVat(orderAmount)))}</small>` : ''}<small>${order && net != null ? `Diferencia: ${eh(diffText)}${orderAmount > 0 ? ` · ${eh(((compare.diff / orderAmount) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%` : ''}` : 'Opcional'}</small>${order && net != null ? `<div class="mt-2">${invoiceVatStatusBadge(compare)}</div>` : ''}</div>`;
   }
 
   async function copyInvoiceVatCalculation() {
@@ -2638,8 +2728,9 @@
     const order = S.orders.find((item) => item.id === E.invoiceVatCalculatorOrderSelect.value) || null;
     const lines = [`Factura con IVA: ${formatCurrency(gross)}`, `IVA (${formatPercent(rate)}): ${formatCurrency(vat)}`, `Importe sin IVA: ${formatCurrency(net)}`];
     if (order) {
-      const diff = net - number(order.total_amount);
-      lines.push(`Pedido ${order.order_code}: ${formatCurrency(order.total_amount)}`, `Diferencia: ${diff > 0 ? '+' : ''}${formatCurrency(diff)}`);
+      const orderAmount = invoiceComparisonOrderTotal(order);
+      const diff = net - orderAmount;
+      lines.push(`Pedido ${order.order_code} subtotal: ${formatCurrency(orderAmount)}`, `Pedido con IVA 21%: ${formatCurrency(totalWithVat(orderAmount))}`, `Diferencia: ${diff > 0 ? '+' : ''}${formatCurrency(diff)}`);
     }
     await copyText(lines.join('\n'));
   }
@@ -2697,7 +2788,8 @@
     return `<option value="">Sin pedido</option>${orders.map((order) => {
       const service = serviceById(order.service_id);
       const selected = order.id === selectedId ? ' selected' : '';
-      return `<option value="${ea(order.id)}"${selected}>${eh(order.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(order.total_amount))}</option>`;
+      const comparable = invoiceComparisonOrderTotal(order);
+      return `<option value="${ea(order.id)}"${selected}>${eh(order.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(comparable))}</option>`;
     }).join('')}`;
   }
 
@@ -2707,15 +2799,16 @@
     const net = gross == null ? null : (rate > 0 ? gross / (1 + rate / 100) : gross);
     const vat = gross == null || net == null ? null : gross - net;
     const order = S.orders.find((item) => item.id === row.orderId) || null;
-    const result = order && net != null ? invoiceVatDifferenceStatus(number(order.total_amount), net) : { status: 'partial', diff: null };
-    return { gross, rate, net, vat, order, result };
+    const orderAmount = order ? invoiceComparisonOrderTotal(order) : null;
+    const result = order && net != null ? invoiceVatDifferenceStatus(orderAmount, net) : { status: 'partial', diff: null };
+    return { gross, rate, net, vat, order, orderAmount, result };
   }
 
   function renderInvoiceVatBatch() {
     if (!E.invoiceVatBatchBody) return;
     if (!S.invoiceVatBatchLoaded) loadInvoiceVatBatchDraft();
     E.invoiceVatBatchBody.innerHTML = S.invoiceVatBatchRows.map((row, index) => {
-      const { gross, net, order, result } = invoiceVatBatchMetrics(row);
+      const { gross, net, order, orderAmount, result } = invoiceVatBatchMetrics(row);
       const diff = result.diff == null ? '—' : `${result.diff > 0 ? '+' : ''}${formatCurrency(result.diff)}`;
       return `<tr data-invoice-vat-batch-row="${ea(row.id)}">
         <td class="invoice-vat-batch-index">${index + 1}</td>
@@ -2725,8 +2818,8 @@
         <td><div class="input-group input-group-sm"><input class="form-control text-end" data-vat-batch-field="vatRate" type="number" min="0" max="100" step="0.01" value="${ea(row.vatRate)}"><span class="input-group-text">%</span></div></td>
         <td><strong class="text-primary">${net == null ? '—' : eh(formatCurrency(net))}</strong><div class="table-subtitle">Base sin IVA</div></td>
         <td><select class="form-select form-select-sm" data-vat-batch-field="orderId">${invoiceVatBatchOrderOptions(row.orderId)}</select></td>
-        <td><strong>${order ? eh(formatCurrency(order.total_amount)) : '—'}</strong></td>
-        <td><strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${eh(diff)}</strong>${order && net != null && number(order.total_amount) > 0 ? `<div class="table-subtitle">${eh(((result.diff / number(order.total_amount)) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%</div>` : ''}</td>
+        <td><strong>${order ? eh(formatCurrency(orderAmount)) : '—'}</strong>${order ? `<div class="table-subtitle">c/IVA ${eh(formatCurrency(totalWithVat(orderAmount)))}</div>` : ''}</td>
+        <td><strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${eh(diff)}</strong>${order && net != null && orderAmount > 0 ? `<div class="table-subtitle">${eh(((result.diff / orderAmount) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%</div>` : ''}</td>
         <td>${invoiceVatStatusBadge(result)}</td>
         <td><div class="d-flex gap-1 justify-content-end">${row.sourceInvoiceId ? `<button class="btn btn-outline-primary btn-sm" type="button" data-vat-batch-open-invoice="${ea(row.sourceInvoiceId)}" title="Abrir PDF de la factura"><i class="bi bi-file-earmark-pdf"></i></button>` : ''}<button class="btn btn-outline-danger btn-sm" type="button" data-vat-batch-delete="${ea(row.id)}" title="Quitar fila"><i class="bi bi-trash3"></i></button></div></td>
       </tr>`;
@@ -2741,7 +2834,7 @@
     const linked = valid.filter((item) => item.order && item.net != null);
     const grossTotal = valid.reduce((sum, item) => sum + number(item.gross), 0);
     const netTotal = valid.reduce((sum, item) => sum + number(item.net), 0);
-    const orderTotal = linked.reduce((sum, item) => sum + number(item.order.total_amount), 0);
+    const orderTotal = linked.reduce((sum, item) => sum + number(item.orderAmount), 0);
     const diffTotal = linked.reduce((sum, item) => sum + number(item.result.diff), 0);
     const okCount = linked.filter((item) => item.result.status === 'ok').length;
     const diffCount = linked.filter((item) => ['over','under'].includes(item.result.status)).length;
@@ -2785,13 +2878,13 @@
 
   function updateInvoiceVatBatchComputedCells(tr, row) {
     if (!tr) return;
-    const { net, order, result } = invoiceVatBatchMetrics(row);
+    const { net, order, orderAmount, result } = invoiceVatBatchMetrics(row);
     const cells = tr.querySelectorAll('td');
     if (cells[5]) cells[5].innerHTML = `<strong class="text-primary">${net == null ? '—' : eh(formatCurrency(net))}</strong><div class="table-subtitle">Base sin IVA</div>`;
-    if (cells[7]) cells[7].innerHTML = `<strong>${order ? eh(formatCurrency(order.total_amount)) : '—'}</strong>`;
+    if (cells[7]) cells[7].innerHTML = `<strong>${order ? eh(formatCurrency(orderAmount)) : '—'}</strong>${order ? `<div class="table-subtitle">c/IVA ${eh(formatCurrency(totalWithVat(orderAmount)))}</div>` : ''}`;
     if (cells[8]) {
       const diff = result.diff == null ? '—' : `${result.diff > 0 ? '+' : ''}${formatCurrency(result.diff)}`;
-      cells[8].innerHTML = `<strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${eh(diff)}</strong>${order && net != null && number(order.total_amount) > 0 ? `<div class="table-subtitle">${eh(((result.diff / number(order.total_amount)) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%</div>` : ''}`;
+      cells[8].innerHTML = `<strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${eh(diff)}</strong>${order && net != null && orderAmount > 0 ? `<div class="table-subtitle">${eh(((result.diff / orderAmount) * 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }))}%</div>` : ''}`;
     }
     if (cells[9]) cells[9].innerHTML = invoiceVatStatusBadge(result);
   }
@@ -2886,12 +2979,12 @@
     let diffTotal = 0;
     let linked = 0;
     usable.forEach((row) => {
-      const { gross, rate, net, order, result } = invoiceVatBatchMetrics(row);
+      const { gross, rate, net, order, orderAmount, result } = invoiceVatBatchMetrics(row);
       if (gross != null) grossTotal += gross;
       if (net != null) netTotal += net;
       if (order && net != null) {
         linked += 1;
-        orderTotal += number(order.total_amount);
+        orderTotal += number(orderAmount);
         diffTotal += number(result.diff);
       }
       const statusText = result.status === 'ok' ? 'Coincide' : result.status === 'over' ? 'Factura mayor' : result.status === 'under' ? 'Factura menor' : 'Sin comparar';
@@ -2902,7 +2995,7 @@
         formatPercent(rate),
         net == null ? '' : formatCurrency(net),
         order?.order_code || 'Sin pedido',
-        order ? formatCurrency(order.total_amount) : '',
+        order ? formatCurrency(orderAmount) : '',
         result.diff == null ? '' : `${result.diff > 0 ? '+' : ''}${formatCurrency(result.diff)}`,
         statusText
       ].join('\t'));
@@ -2915,9 +3008,8 @@
     return S.invoiceVatBatchRows
       .filter((row) => parseInvoiceMoneyInput(row.gross) != null || row.invoiceNumber || row.orderId)
       .map((row, index) => {
-        const { gross, rate, net, vat, order, result } = invoiceVatBatchMetrics(row);
+        const { gross, rate, net, vat, order, orderAmount, result } = invoiceVatBatchMetrics(row);
         const service = order ? serviceById(order.service_id) : null;
-        const orderAmount = order ? number(order.total_amount) : null;
         const diffPercent = orderAmount && result.diff != null ? (result.diff / orderAmount) * 100 : null;
         const statusText = result.status === 'ok'
           ? 'Coincide'
@@ -3230,11 +3322,13 @@
     E.invoiceVatReconciliationBody.innerHTML = S.invoices.map((invoice) => {
       const { net, source, gross } = invoiceNetValue(invoice, rate);
       const order = S.orders.find((item) => item.id === invoice.matched_order_id) || null;
-      const result = order ? invoiceVatDifferenceStatus(number(order.total_amount), net) : { status: 'partial', diff: null };
+      const orderAmount = order ? invoiceComparisonOrderTotal(order) : null;
+      const result = order ? invoiceVatDifferenceStatus(orderAmount, net) : { status: 'partial', diff: null };
       const difference = result.diff == null ? '—' : `${result.diff > 0 ? '+' : ''}${formatCurrency(result.diff)}`;
       const options = `<option value="">Sin pedido</option>${[...S.orders].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).map((candidate) => {
         const service = serviceById(candidate.service_id);
-        return `<option value="${ea(candidate.id)}" ${candidate.id === invoice.matched_order_id ? 'selected' : ''}>${eh(candidate.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(candidate.total_amount))}</option>`;
+        const comparable = invoiceComparisonOrderTotal(candidate);
+        return `<option value="${ea(candidate.id)}" ${candidate.id === invoice.matched_order_id ? 'selected' : ''}>${eh(candidate.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(comparable))}</option>`;
       }).join('')}`;
       const sourceLabel = source === 'pdf' ? 'Subtotal leído' : (source === 'calculated' ? `Calculado al ${formatPercent(rate)}` : 'No disponible');
       const invoiceDate = invoice.invoice_date ? new Intl.DateTimeFormat('es-AR').format(new Date(`${invoice.invoice_date}T12:00:00`)) : 'No detectada';
@@ -3244,7 +3338,7 @@
         <td><strong>${gross == null ? 'No leído' : eh(formatCurrency(gross))}</strong></td>
         <td><strong class="text-primary">${net == null ? 'No leído' : eh(formatCurrency(net))}</strong><div class="table-subtitle">${eh(sourceLabel)}</div></td>
         <td><select class="form-select form-select-sm invoice-vat-order-select" data-invoice-vat-order="${ea(invoice.id)}">${options}</select></td>
-        <td><strong>${order ? eh(formatCurrency(order.total_amount)) : '—'}</strong></td>
+        <td><strong>${order ? eh(formatCurrency(orderAmount)) : '—'}</strong>${order ? `<div class="table-subtitle">c/IVA ${eh(formatCurrency(totalWithVat(orderAmount)))}</div>` : ''}</td>
         <td><strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${eh(difference)}</strong></td>
         <td>${invoiceVatStatusBadge(result)}</td>
         <td><div class="d-flex flex-wrap gap-1 justify-content-end"><button class="btn btn-outline-secondary btn-sm fw-bold" type="button" data-invoice-vat-open="${ea(invoice.id)}" title="Abrir PDF"><i class="bi bi-file-earmark-pdf me-1"></i>PDF</button><button class="btn btn-outline-primary btn-sm fw-bold" type="button" data-invoice-vat-save="${ea(invoice.id)}"><i class="bi bi-link-45deg me-1"></i>Vincular</button><button class="btn ${invoiceVatBatchHasSourceInvoice(invoice.id) ? 'btn-success' : 'btn-primary'} btn-sm fw-bold" type="button" data-invoice-vat-add="${ea(invoice.id)}" ${invoiceVatBatchHasSourceInvoice(invoice.id) ? 'disabled' : ''} title="Añadir al lote superior de conciliación"><i class="bi ${invoiceVatBatchHasSourceInvoice(invoice.id) ? 'bi-check2' : 'bi-plus-lg'} me-1"></i>${invoiceVatBatchHasSourceInvoice(invoice.id) ? 'Añadida' : 'Añadir'}</button></div></td>
@@ -3262,9 +3356,10 @@
     const rate = Math.max(0, number(E.invoiceVatDefaultRate.value || 21));
     const { net } = invoiceNetValue(invoice, rate);
     const order = S.orders.find((item) => item.id === select.value) || null;
-    const result = order ? invoiceVatDifferenceStatus(number(order.total_amount), net) : { status: 'partial', diff: null };
+    const orderAmount = order ? invoiceComparisonOrderTotal(order) : null;
+    const result = order ? invoiceVatDifferenceStatus(orderAmount, net) : { status: 'partial', diff: null };
     const cells = row.querySelectorAll('td');
-    if (cells[5]) cells[5].innerHTML = `<strong>${order ? eh(formatCurrency(order.total_amount)) : '—'}</strong>`;
+    if (cells[5]) cells[5].innerHTML = `<strong>${order ? eh(formatCurrency(orderAmount)) : '—'}</strong>${order ? `<div class="table-subtitle">c/IVA ${eh(formatCurrency(totalWithVat(orderAmount)))}</div>` : ''}`;
     if (cells[6]) cells[6].innerHTML = `<strong class="${result.status === 'ok' ? 'text-success' : (result.status === 'partial' ? 'text-secondary' : 'text-danger')}">${result.diff == null ? '—' : eh(`${result.diff > 0 ? '+' : ''}${formatCurrency(result.diff)}`)}</strong>`;
     if (cells[7]) cells[7].innerHTML = invoiceVatStatusBadge(result);
   }
@@ -3403,6 +3498,8 @@
     if (!isFullAdmin() || !E.invoiceTableBody) return;
     if (S.invoiceLoadError) showInvoiceModuleError(invoiceModuleErrorMessage(S.invoiceLoadError));
     else hideInvoiceModuleError();
+    const existingIds = new Set(S.invoices.map((invoice) => invoice.id));
+    [...S.invoiceSelected].forEach((id) => { if (!existingIds.has(id)) S.invoiceSelected.delete(id); });
     const query = normalize(E.invoiceSearch?.value || '');
     const status = E.invoiceStatusFilter?.value || '';
     const statusById = new Map(S.invoices.map((invoice) => [invoice.id, effectiveInvoiceStatus(invoice)]));
@@ -3432,17 +3529,100 @@
       const supplier = invoice.supplier_name || 'Proveedor no identificado';
       const invoiceDate = invoice.invoice_date ? new Intl.DateTimeFormat('es-AR').format(new Date(`${invoice.invoice_date}T12:00:00`)) : 'Fecha no detectada';
       const amount = invoice.total_amount == null ? 'Importe no detectado' : formatCurrency(invoice.total_amount);
-      return `<tr class="invoice-row ${invoice.reviewed ? 'is-reviewed' : ''}">
+      const selected = S.invoiceSelected.has(invoice.id);
+      const liveComparison = order ? compareInvoiceAgainstOrder(invoice, order) : null;
+      return `<tr class="invoice-row ${invoice.reviewed ? 'is-reviewed ' : ''}${selected ? 'is-selected' : ''}">
+        <td class="invoice-select-col"><input class="form-check-input" type="checkbox" data-invoice-select="${ea(invoice.id)}" ${selected ? 'checked' : ''} aria-label="Seleccionar ${ea(invoiceTitle)}"></td>
         <td><div class="order-code">${eh(invoiceTitle)}</div><div class="order-date">${eh(invoice.file_name)}</div></td>
         <td><div class="order-service">${eh(supplier)}</div><div class="table-subtitle">${eh(invoiceDate)}${invoice.supplier_tax_id ? ` · CUIT ${eh(invoice.supplier_tax_id)}` : ''}</div></td>
-        <td><strong>${eh(amount)}</strong><div class="table-subtitle">${number(invoice.pdf_page_count)} ${number(invoice.pdf_page_count) === 1 ? 'página' : 'páginas'}</div></td>
-        <td>${order ? `<div class="order-code">${eh(order.order_code)}</div><div class="table-subtitle">${eh(service?.name || 'Servicio eliminado')}</div>${invoiceHasPrintedOrderReferenceMatch(invoice) ? '<span class="badge text-bg-primary mt-1"><i class="bi bi-link-45deg me-1"></i>Detectado en factura</span>' : ''}` : '<span class="text-secondary">Sin vincular</span>'}</td>
+        <td><strong>${eh(amount)}</strong><div class="table-subtitle">Total con IVA</div>${invoice.subtotal != null ? `<div class="invoice-amount-sub">Subtotal: <strong>${eh(formatCurrency(invoice.subtotal))}</strong>${invoice.tax_amount != null ? ` · IVA: ${eh(formatCurrency(invoice.tax_amount))}` : ''}</div>` : ''}<div class="table-subtitle">${number(invoice.pdf_page_count)} ${number(invoice.pdf_page_count) === 1 ? 'página' : 'páginas'}</div></td>
+        <td>${order ? `<div class="order-code">${eh(order.order_code)}</div><div class="table-subtitle">${eh(service?.name || 'Servicio eliminado')} · ${eh(orderAccountingPeriodKey(order) ? formatAccountingPeriod(orderAccountingPeriodKey(order)) : 'Sin mes')}</div><div class="invoice-order-amounts">Subtotal: <strong>${eh(formatCurrency(liveComparison?.order_total ?? order.total_amount))}</strong> · c/IVA: <strong>${eh(formatCurrency(totalWithVat(liveComparison?.order_total ?? order.total_amount)))}</strong></div>${invoicePriceReference(order) ? '<span class="badge text-bg-info mt-1"><i class="bi bi-clock-history me-1"></i>Lista histórica aplicada</span>' : ''}${invoiceHasPrintedOrderReferenceMatch(invoice) ? '<span class="badge text-bg-primary mt-1 ms-1"><i class="bi bi-link-45deg me-1"></i>Detectado en factura</span>' : ''}` : '<span class="text-secondary">Sin vincular</span>'}</td>
         <td><div class="invoice-confidence"><strong>${Math.round(score)}%</strong><div class="invoice-confidence-track"><span style="width:${score}%"></span></div><small>${eh(invoiceMethodLabel(invoice.match_method))}</small></div></td>
-        <td><span class="badge text-bg-${invoiceStatusClass(effectiveStatus)}">${eh(INVOICE_STATUS_LABELS[effectiveStatus] || effectiveStatus)}</span></td>
+        <td><span class="badge text-bg-${invoiceStatusClass(effectiveStatus)}">${eh(INVOICE_STATUS_LABELS[effectiveStatus] || effectiveStatus)}</span>${renderInvoiceDifferenceMini(liveComparison)}</td>
         <td>${invoice.reviewed ? '<span class="invoice-reviewed"><i class="bi bi-check2-circle"></i> Revisada</span>' : '<span class="text-secondary">Pendiente</span>'}</td>
         <td><div class="action-group"><button class="btn btn-outline-primary" type="button" title="Ver control" data-invoice-open="${ea(invoice.id)}"><i class="bi bi-eye"></i></button><button class="btn btn-outline-danger" type="button" title="Eliminar factura" data-invoice-delete="${ea(invoice.id)}"><i class="bi bi-trash3"></i></button></div></td>
       </tr>`;
-    }).join('') || '<tr><td colspan="8"><div class="empty-inline">No hay facturas que coincidan con los filtros.</div></td></tr>';
+    }).join('') || '<tr><td colspan="9"><div class="empty-inline">No hay facturas que coincidan con los filtros.</div></td></tr>';
+    renderInvoiceSelectionToolbar(filtered);
+  }
+
+  function renderInvoiceDifferenceMini(summary) {
+    if (!summary || !['diferencias', 'parcial'].includes(summary.status)) return '';
+    const totalLine = summary.invoice_total == null
+      ? 'Importe comparable no leído'
+      : `Pedido ${formatCurrency(summary.order_total)} · Factura ${formatCurrency(summary.invoice_total)} · Δ ${formatSignedCurrency(summary.total_difference)}`;
+    const differences = (summary.rows || []).filter((row) => row.result === 'difference').slice(0, 3);
+    const detail = differences.map((row) => `<div><strong>${eh(row.item_name || row.sku || 'Artículo')}</strong><span>Pedido ${row.order_unit_price == null ? '—' : eh(formatCurrency(row.order_unit_price))} · Factura ${row.invoice_unit_price == null ? 'No leído' : eh(formatCurrency(row.invoice_unit_price))}</span></div>`).join('');
+    return `<div class="invoice-difference-mini"><div class="invoice-difference-total">${eh(totalLine)}</div>${detail}${number(summary.difference_count) > 3 ? `<small>+ ${number(summary.difference_count) - 3} diferencias más</small>` : ''}</div>`;
+  }
+
+  function renderInvoiceSelectionToolbar(filtered = []) {
+    const selectedCount = S.invoiceSelected.size;
+    E.invoiceSelectionToolbar.classList.toggle('d-none', selectedCount === 0);
+    E.invoiceSelectedCount.textContent = String(selectedCount);
+    E.deleteSelectedInvoicesButton.disabled = selectedCount === 0;
+    const visibleIds = filtered.map((invoice) => invoice.id);
+    const visibleSelected = visibleIds.filter((id) => S.invoiceSelected.has(id)).length;
+    E.invoiceSelectAll.checked = visibleIds.length > 0 && visibleSelected === visibleIds.length;
+    E.invoiceSelectAll.indeterminate = visibleSelected > 0 && visibleSelected < visibleIds.length;
+    E.invoiceSelectAll.disabled = visibleIds.length === 0;
+  }
+
+  function handleInvoiceSelectionChange(event) {
+    const checkbox = event.target.closest('[data-invoice-select]');
+    if (!checkbox) return;
+    if (checkbox.checked) S.invoiceSelected.add(checkbox.dataset.invoiceSelect);
+    else S.invoiceSelected.delete(checkbox.dataset.invoiceSelect);
+    renderInvoices();
+  }
+
+  function toggleVisibleInvoiceSelections() {
+    const query = normalize(E.invoiceSearch?.value || '');
+    const status = E.invoiceStatusFilter?.value || '';
+    const visible = S.invoices.filter((invoice) => {
+      const order = S.orders.find((item) => item.id === invoice.matched_order_id);
+      const service = order ? serviceById(order.service_id) : null;
+      const haystack = normalize(`${invoice.invoice_number || ''} ${invoice.file_name || ''} ${invoice.supplier_name || ''} ${invoice.supplier_tax_id || ''} ${order?.order_code || ''} ${service?.name || ''}`);
+      return (!query || haystack.includes(query)) && (!status || effectiveInvoiceStatus(invoice) === status);
+    });
+    visible.forEach((invoice) => {
+      if (E.invoiceSelectAll.checked) S.invoiceSelected.add(invoice.id);
+      else S.invoiceSelected.delete(invoice.id);
+    });
+    renderInvoices();
+  }
+
+  function clearInvoiceSelection() {
+    S.invoiceSelected.clear();
+    renderInvoices();
+  }
+
+  async function deleteSelectedInvoices() {
+    if (!isFullAdmin() || !S.invoiceSelected.size) return;
+    const invoices = S.invoices.filter((invoice) => S.invoiceSelected.has(invoice.id));
+    if (!invoices.length) return;
+    if (!confirm(`¿Eliminar ${invoices.length} factura${invoices.length === 1 ? '' : 's'} seleccionada${invoices.length === 1 ? '' : 's'}? También se eliminarán sus PDF privados.`)) return;
+    buttonBusy(E.deleteSelectedInvoicesButton, true, 'Eliminando...');
+    try {
+      const ids = invoices.map((invoice) => invoice.id);
+      const paths = invoices.map((invoice) => invoice.storage_path).filter(Boolean);
+      const { error } = await S.sb.from('supplier_invoices').delete().in('id', ids);
+      if (error) throw error;
+      let storageError = null;
+      if (paths.length) {
+        const result = await S.sb.storage.from(INVOICE_BUCKET).remove(paths);
+        storageError = result.error || null;
+      }
+      S.invoices = S.invoices.filter((invoice) => !S.invoiceSelected.has(invoice.id));
+      S.invoiceSelected.clear();
+      renderInvoices();
+      toast(storageError ? 'Facturas eliminadas. Algunos PDF privados deberán limpiarse desde Storage.' : `${ids.length} factura${ids.length === 1 ? '' : 's'} eliminada${ids.length === 1 ? '' : 's'}.`, storageError ? 'info' : 'success');
+    } catch (error) {
+      console.error(error);
+      toast(invoiceModuleErrorMessage(error), 'error');
+    } finally {
+      buttonBusy(E.deleteSelectedInvoicesButton, false);
+    }
   }
 
   function showInvoiceModuleError(message) {
@@ -4587,9 +4767,10 @@
       reasons.push(`${skuMatches} SKU coincidente${skuMatches === 1 ? '' : 's'}`);
     }
 
-    if ((parsed.totalAmount != null || parsed.subtotal != null) && number(order.total_amount) > 0) {
-      const comparable = selectInvoiceComparableAmount(parsed, order.total_amount);
-      const diffPercent = comparable.value == null ? 100 : Math.abs(number(comparable.value) - number(order.total_amount)) / Math.max(1, number(order.total_amount)) * 100;
+    const candidateOrderTotal = invoiceComparisonOrderTotal(order, orderItems);
+    if ((parsed.totalAmount != null || parsed.subtotal != null) && candidateOrderTotal > 0) {
+      const comparable = selectInvoiceComparableAmount(parsed, candidateOrderTotal);
+      const diffPercent = comparable.value == null ? 100 : Math.abs(number(comparable.value) - candidateOrderTotal) / Math.max(1, candidateOrderTotal) * 100;
       const basisLabel = comparable.basis === 'subtotal' ? 'subtotal' : 'total';
       if (diffPercent <= 0.5) { score += 30; reasons.push(`Importe ${basisLabel} prácticamente exacto`); }
       else if (diffPercent <= 3) { score += 20; reasons.push(`Importe ${basisLabel} cercano`); }
@@ -4615,7 +4796,7 @@
       order_id: order.id,
       order_code: order.order_code,
       service_name: service?.name || 'Servicio eliminado',
-      total_amount: number(order.total_amount),
+      total_amount: candidateOrderTotal,
       created_at: order.created_at,
       score,
       reasons
@@ -4656,23 +4837,55 @@
     };
   }
 
+  function invoicePriceReference(order) {
+    const value = order?.invoice_price_reference;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  }
+
+  function invoicePriceReferenceItem(order, orderItem) {
+    const reference = invoicePriceReference(order);
+    if (!reference?.items || typeof reference.items !== 'object') return null;
+    return reference.items[orderItem.id] || null;
+  }
+
+  function comparisonPriceForOrderItem(order, orderItem) {
+    const referenceItem = invoicePriceReferenceItem(order, orderItem);
+    const originalUnit = number(orderItem.unit_price);
+    const originalLine = number(orderItem.line_total);
+    if (!referenceItem || referenceItem.final_unit_price == null) {
+      const originalListUnit = orderItem?.list_unit_price == null ? originalUnit : number(orderItem.list_unit_price);
+      return { unit: originalUnit, line: originalLine, listUnit: originalListUnit, originalUnit, originalLine, originalListUnit, overridden: false };
+    }
+    const unit = roundMoney(referenceItem.final_unit_price);
+    const listUnit = referenceItem.list_unit_price == null ? unit : roundMoney(referenceItem.list_unit_price);
+    const originalListUnit = orderItem?.list_unit_price == null ? originalUnit : number(orderItem.list_unit_price);
+    const line = roundMoney(number(orderItem.quantity) * unit);
+    return { unit, line, listUnit, originalUnit, originalLine, originalListUnit, overridden: Math.abs(unit - originalUnit) > 0.009 };
+  }
+
+  function invoiceComparisonOrderTotal(order, orderItems = itemsForOrder(order.id)) {
+    if (!invoicePriceReference(order)) return number(order.total_amount);
+    return roundMoney(orderItems.reduce((sum, item) => sum + comparisonPriceForOrderItem(order, item).line, 0));
+  }
+
   function compareInvoiceAgainstOrder(parsedOrInvoice, order) {
     const invoiceItems = Array.isArray(parsedOrInvoice?.items)
       ? parsedOrInvoice.items
       : (Array.isArray(parsedOrInvoice?.parsed_items) ? parsedOrInvoice.parsed_items : []);
-    const comparableAmount = selectInvoiceComparableAmount(parsedOrInvoice, order.total_amount);
+    const orderItems = itemsForOrder(order.id);
+    const comparisonOrderTotal = invoiceComparisonOrderTotal(order, orderItems);
+    const comparableAmount = selectInvoiceComparableAmount(parsedOrInvoice, comparisonOrderTotal);
     const invoiceTotal = comparableAmount.value;
     const invoiceFiscalTotal = parsedOrInvoice?.totalAmount != null ? parsedOrInvoice.totalAmount : parsedOrInvoice?.total_amount;
     const invoiceSubtotal = parsedOrInvoice?.subtotal != null ? parsedOrInvoice.subtotal : null;
-    const orderItems = itemsForOrder(order.id);
     const used = new Set();
     const hasStructuredItems = invoiceItems.length > 0;
     const rows = orderItems.map((orderItem) => {
-      if (!hasStructuredItems) return unreadableInvoiceLine(orderItem);
+      if (!hasStructuredItems) return unreadableInvoiceLine(order, orderItem);
       const invoiceIndex = findInvoiceItemForOrderItem(orderItem, invoiceItems, used);
       const invoiceItem = invoiceIndex >= 0 ? invoiceItems[invoiceIndex] : null;
       if (invoiceIndex >= 0) used.add(invoiceIndex);
-      return compareInvoiceLine(orderItem, invoiceItem);
+      return compareInvoiceLine(order, orderItem, invoiceItem);
     });
 
     invoiceItems.forEach((item, index) => {
@@ -4693,8 +4906,8 @@
       });
     });
 
-    const totalTolerance = moneyTolerance(order.total_amount);
-    const totalDifference = invoiceTotal == null ? null : roundMoney(number(invoiceTotal) - number(order.total_amount));
+    const totalTolerance = moneyTolerance(comparisonOrderTotal);
+    const totalDifference = invoiceTotal == null ? null : roundMoney(number(invoiceTotal) - comparisonOrderTotal);
     const totalOk = totalDifference != null && Math.abs(totalDifference) <= totalTolerance;
     const missingCount = rows.filter((row) => row.result === 'missing').length;
     const extraCount = rows.filter((row) => row.result === 'extra').length;
@@ -4710,7 +4923,12 @@
       ...extractionMeta,
       status,
       total_ok: totalOk,
-      order_total: number(order.total_amount),
+      order_total: comparisonOrderTotal,
+      order_total_original: number(order.total_amount),
+      invoice_price_reference_active: Boolean(invoicePriceReference(order)),
+      invoice_price_reference_source: invoicePriceReference(order)?.source_file || null,
+      invoice_price_reference_applied_count: number(invoicePriceReference(order)?.applied_count),
+      invoice_price_reference_missing_count: number(invoicePriceReference(order)?.missing_count),
       invoice_total: invoiceTotal == null ? null : number(invoiceTotal),
       invoice_document_total: invoiceFiscalTotal == null ? null : number(invoiceFiscalTotal),
       invoice_subtotal: invoiceSubtotal == null ? null : number(invoiceSubtotal),
@@ -4770,7 +4988,8 @@
     return intersection / Math.max(tokensA.size, tokensB.size);
   }
 
-  function unreadableInvoiceLine(orderItem) {
+  function unreadableInvoiceLine(order, orderItem) {
+    const pricing = comparisonPriceForOrderItem(order, orderItem);
     return {
       key: orderItem.id,
       result: 'partial',
@@ -4779,16 +4998,19 @@
       sku: orderItem.item_sku || '',
       order_quantity: number(orderItem.quantity),
       invoice_quantity: null,
-      order_unit_price: number(orderItem.unit_price),
+      order_unit_price: pricing.unit,
+      order_unit_price_original: pricing.originalUnit,
       invoice_unit_price: null,
-      order_line_total: number(orderItem.line_total),
+      order_line_total: pricing.line,
+      order_line_total_original: pricing.originalLine,
       invoice_line_total: null,
       issues: [],
       notes: ['No se pudo estructurar esta línea desde el PDF']
     };
   }
 
-  function compareInvoiceLine(orderItem, invoiceItem) {
+  function compareInvoiceLine(order, orderItem, invoiceItem) {
+    const pricing = comparisonPriceForOrderItem(order, orderItem);
     if (!invoiceItem) {
       return {
         key: orderItem.id,
@@ -4798,9 +5020,11 @@
         sku: orderItem.item_sku || '',
         order_quantity: number(orderItem.quantity),
         invoice_quantity: null,
-        order_unit_price: number(orderItem.unit_price),
+        order_unit_price: pricing.unit,
+        order_unit_price_original: pricing.originalUnit,
         invoice_unit_price: null,
-        order_line_total: number(orderItem.line_total),
+        order_line_total: pricing.line,
+        order_line_total_original: pricing.originalLine,
         invoice_line_total: null,
         issues: ['Artículo pedido no encontrado en la factura'],
         notes: []
@@ -4812,9 +5036,9 @@
     const invoiceUnit = nullableNumber(invoiceItem.unit_price);
     const invoiceLine = nullableNumber(invoiceItem.line_total);
     const orderQty = number(orderItem.quantity);
-    const finalUnit = number(orderItem.unit_price);
-    const listUnit = orderItem.list_unit_price == null ? finalUnit : number(orderItem.list_unit_price);
-    const finalLine = number(orderItem.line_total);
+    const finalUnit = pricing.unit;
+    const listUnit = pricing.listUnit == null ? finalUnit : number(pricing.listUnit);
+    const finalLine = pricing.line;
     const grossLine = roundMoney(orderQty * listUnit);
     const hasDiscount = number(orderItem.discount_percent) > 0 && Math.abs(listUnit - finalUnit) > moneyTolerance(finalUnit);
 
@@ -4841,8 +5065,10 @@
       order_quantity: orderQty,
       invoice_quantity: invoiceQty,
       order_unit_price: finalUnit,
+      order_unit_price_original: pricing.originalUnit,
       invoice_unit_price: invoiceUnit,
       order_line_total: finalLine,
+      order_line_total_original: pricing.originalLine,
       invoice_line_total: invoiceLine,
       issues,
       notes
@@ -4900,7 +5126,7 @@
   function renderInvoiceDetail(invoice) {
     const order = S.orders.find((item) => item.id === invoice.matched_order_id) || null;
     const service = order ? serviceById(order.service_id) : null;
-    const summary = normalizeInvoiceComparisonSummary(invoice.comparison_summary, invoice.comparison_status);
+    const summary = order ? compareInvoiceAgainstOrder(invoice, order) : normalizeInvoiceComparisonSummary(invoice.comparison_summary, invoice.comparison_status);
     E.invoiceDetailTitle.textContent = invoice.invoice_number ? `Factura ${invoice.invoice_number}` : invoice.file_name;
     E.invoiceDetailSubtitle.textContent = `${invoice.file_name} · ${invoiceHasPrintedOrderReferenceMatch(invoice) ? 'Pedido detectado en factura' : invoiceMethodLabel(invoice.match_method)} · ${invoiceExtractionLabel(summary)}`;
     E.invoiceRawText.textContent = invoice.extracted_text || 'No se pudo extraer texto del PDF.';
@@ -4922,6 +5148,7 @@
 
     populateInvoiceOrderSelect(invoice.matched_order_id);
     renderInvoiceCandidateHints(invoice);
+    renderInvoicePriceReferencePanel(order);
     renderInvoiceAnalysisSummary(invoice, summary, order, service);
     renderInvoiceComparison(summary);
     E.toggleInvoiceReviewedButton.innerHTML = invoice.reviewed
@@ -4930,6 +5157,161 @@
     E.toggleInvoiceReviewedButton.classList.toggle('btn-outline-success', !invoice.reviewed);
     E.toggleInvoiceReviewedButton.classList.toggle('btn-outline-secondary', invoice.reviewed);
     E.invoiceDetailError.classList.add('d-none');
+  }
+
+  function renderInvoicePriceReferencePanel(order) {
+    if (!E.invoicePriceReferencePanel) return;
+    E.invoicePriceReferencePanel.classList.toggle('d-none', !order);
+    if (!order) return;
+    const reference = invoicePriceReference(order);
+    E.invoicePriceReferenceOrder.textContent = `${order.order_code} · ${serviceById(order.service_id)?.name || 'Servicio'}`;
+    E.invoicePriceReferenceStatus.innerHTML = reference
+      ? `<span class="badge text-bg-info"><i class="bi bi-clock-history me-1"></i>Lista histórica activa</span><span>${eh(reference.source_file || 'Archivo')} · ${number(reference.applied_count)} aplicado${number(reference.applied_count) === 1 ? '' : 's'}${number(reference.missing_count) ? ` · ${number(reference.missing_count)} sin coincidencia` : ''}</span>`
+      : '<span class="text-secondary">Usa los precios originales guardados en el pedido.</span>';
+    E.invoicePriceReferenceClearButton.classList.toggle('d-none', !reference);
+    if (!S.invoicePriceReferenceDraft) E.invoicePriceReferencePreview.classList.add('d-none');
+  }
+
+  function clearInvoicePriceReferenceDraft() {
+    S.invoicePriceReferenceDraft = null;
+    E.invoicePriceReferenceFile.value = '';
+    E.invoicePriceReferencePreview.classList.add('d-none');
+    E.invoicePriceReferencePreview.innerHTML = '';
+    E.invoicePriceReferenceDraftActions.classList.add('d-none');
+    E.invoicePriceReferenceDraftActions.classList.remove('d-flex');
+  }
+
+  async function handleInvoicePriceReferenceFile() {
+    const file = E.invoicePriceReferenceFile.files?.[0];
+    if (!file) return clearInvoicePriceReferenceDraft();
+    const invoice = invoiceById(S.selectedInvoiceId);
+    const order = invoice ? S.orders.find((item) => item.id === invoice.matched_order_id) : null;
+    if (!order) return toast('Primero vinculá la factura con un pedido.', 'error');
+    if (!window.XLSX) return toast('No está disponible el lector de Excel. Recargá la aplicación.', 'error');
+    const extension = String(file.name.split('.').pop() || '').toLowerCase();
+    if (!['xlsx', 'xls', 'xlsb', 'csv'].includes(extension)) return toast('La lista debe ser XLSX, XLS, XLSB o CSV.', 'error');
+    if (file.size > 20 * 1024 * 1024) return toast('La lista supera los 20 MB.', 'error');
+    buttonBusy(E.invoicePriceReferencePickButton, true, 'Analizando...');
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { cellDates: false, cellNF: false, cellText: true });
+      let best = null;
+      for (const sheetName of workbook.SheetNames || []) {
+        const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, defval: '', raw: false, blankrows: false });
+        const detection = detectPriceImportStructure(rows);
+        const rank = detection.score + (detection.confident ? 1000 : 0);
+        const bestRank = best ? best.detection.score + (best.detection.confident ? 1000 : 0) : -1;
+        if (!best || rank > bestRank) best = { sheetName, rows, detection };
+      }
+      if (!best || !best.detection.confident) throw new Error('No pude identificar con seguridad las columnas SKU y precio. Usá una lista con encabezados claros, por ejemplo “SKU” y “Precio”.');
+      const { headerRow, skuColumn, priceColumn } = best.detection;
+      const prices = new Map();
+      best.rows.slice(headerRow + 1).forEach((row) => {
+        const sku = spreadsheetSku(row[skuColumn]);
+        const parsed = parseSpreadsheetPrice(row[priceColumn]);
+        if (!sku || !parsed.valid || roundMoney(parsed.value) <= 0) return;
+        const key = skuKey(sku);
+        if (!prices.has(key)) prices.set(key, roundMoney(parsed.value));
+      });
+      const items = itemsForOrder(order.id);
+      const referenceItems = {};
+      const preview = [];
+      let applied = 0;
+      let missing = 0;
+      items.forEach((item) => {
+        const sku = spreadsheetSku(item.item_sku);
+        const listPrice = sku ? prices.get(skuKey(sku)) : null;
+        if (listPrice == null) {
+          missing += 1;
+          preview.push({ item, matched: false });
+          return;
+        }
+        const discountPercent = number(item.discount_percent) || (order.pickup_at_naon === true ? number(order.discount_percent_snapshot || NAON_DISCOUNT_PERCENT) : 0);
+        const finalUnit = roundMoney(listPrice * (1 - discountPercent / 100));
+        referenceItems[item.id] = { sku: item.item_sku || '', list_unit_price: listPrice, final_unit_price: finalUnit, discount_percent: discountPercent };
+        applied += 1;
+        preview.push({ item, matched: true, listPrice, finalUnit, discountPercent });
+      });
+      if (!applied) throw new Error('Ningún SKU del pedido coincide con la lista seleccionada.');
+      const reference = {
+        source_file: file.name,
+        source_sheet: best.sheetName,
+        header_row: headerRow + 1,
+        applied_at: new Date().toISOString(),
+        applied_count: applied,
+        missing_count: missing,
+        items: referenceItems
+      };
+      S.invoicePriceReferenceDraft = { orderId: order.id, reference, preview };
+      renderInvoicePriceReferencePreview(order);
+    } catch (error) {
+      console.error(error);
+      clearInvoicePriceReferenceDraft();
+      toast(error.message || 'No se pudo leer la lista histórica.', 'error');
+    } finally {
+      buttonBusy(E.invoicePriceReferencePickButton, false);
+    }
+  }
+
+  function renderInvoicePriceReferencePreview(order) {
+    const draft = S.invoicePriceReferenceDraft;
+    if (!draft || draft.orderId !== order.id) return;
+    const matchedTotal = roundMoney(draft.preview.reduce((sum, row) => sum + (row.matched ? roundMoney(number(row.item.quantity) * row.finalUnit) : number(row.item.line_total)), 0));
+    E.invoicePriceReferencePreview.classList.remove('d-none');
+    E.invoicePriceReferenceDraftActions.classList.remove('d-none');
+    E.invoicePriceReferenceDraftActions.classList.add('d-flex');
+    E.invoicePriceReferencePreview.innerHTML = `<div class="invoice-price-reference-preview-head"><div><strong>${eh(draft.reference.source_file)}</strong><span>${eh(draft.reference.source_sheet)} · ${draft.reference.applied_count} coincidencias · ${draft.reference.missing_count} sin coincidencia</span></div><div><span>Subtotal de referencia</span><strong>${eh(formatCurrency(matchedTotal))}</strong><small>Total c/IVA: ${eh(formatCurrency(totalWithVat(matchedTotal)))}</small></div></div><div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Insumo</th><th>SKU</th><th>Pedido original</th><th>Lista</th><th>Referencia para factura</th><th>Estado</th></tr></thead><tbody>${draft.preview.map((row) => `<tr><td><strong>${eh(row.item.item_name)}</strong></td><td>${eh(row.item.item_sku || '—')}</td><td>${eh(formatCurrency(row.item.unit_price))}</td><td>${row.matched ? eh(formatCurrency(row.listPrice)) : '—'}</td><td>${row.matched ? `${eh(formatCurrency(row.finalUnit))}${row.discountPercent ? `<small class="d-block text-secondary">${eh(formatPercent(row.discountPercent))} desc.</small>` : ''}` : eh(formatCurrency(row.item.unit_price))}</td><td>${row.matched ? '<span class="badge text-bg-success">Coincide</span>' : '<span class="badge text-bg-warning">Conserva original</span>'}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+
+  async function applyInvoicePriceReferenceDraft() {
+    const draft = S.invoicePriceReferenceDraft;
+    if (!draft || !isFullAdmin()) return;
+    buttonBusy(E.invoicePriceReferenceApplyButton, true, 'Aplicando...');
+    try {
+      const { error } = await S.sb.rpc('admin_set_order_invoice_price_reference', { p_order_id: draft.orderId, p_reference: draft.reference });
+      if (error) throw error;
+      const selectedInvoiceId = S.selectedInvoiceId;
+      clearInvoicePriceReferenceDraft();
+      await refreshAdmin(false);
+      const invoice = invoiceById(selectedInvoiceId);
+      if (invoice) {
+        S.selectedInvoiceId = selectedInvoiceId;
+        await syncSelectedInvoiceComparison(invoice);
+        renderInvoiceDetail(invoiceById(selectedInvoiceId) || invoice);
+      }
+      renderInvoices();
+      toast('Lista histórica aplicada sólo como referencia de conciliación. El pedido y el catálogo no fueron modificados.', 'success');
+    } catch (error) {
+      console.error(error);
+      const message = String(error?.message || '');
+      toast(message.includes('admin_set_order_invoice_price_reference') || message.includes('schema cache') ? 'Falta ejecutar actualizar-facturacion-periodos-iva.sql en Supabase.' : (message || 'No se pudo aplicar la lista histórica.'), 'error');
+    } finally {
+      buttonBusy(E.invoicePriceReferenceApplyButton, false);
+    }
+  }
+
+  async function clearInvoiceOrderPriceReference() {
+    const invoice = invoiceById(S.selectedInvoiceId);
+    const order = invoice ? S.orders.find((item) => item.id === invoice.matched_order_id) : null;
+    if (!order || !invoicePriceReference(order) || !confirm('¿Quitar la lista histórica de este pedido? La comparación volverá a usar los precios originales guardados.')) return;
+    buttonBusy(E.invoicePriceReferenceClearButton, true, 'Quitando...');
+    try {
+      const { error } = await S.sb.rpc('admin_set_order_invoice_price_reference', { p_order_id: order.id, p_reference: null });
+      if (error) throw error;
+      const selectedInvoiceId = S.selectedInvoiceId;
+      await refreshAdmin(false);
+      const updatedInvoice = invoiceById(selectedInvoiceId);
+      if (updatedInvoice) {
+        await syncSelectedInvoiceComparison(updatedInvoice);
+        renderInvoiceDetail(invoiceById(selectedInvoiceId) || updatedInvoice);
+      }
+      renderInvoices();
+      toast('Referencia histórica eliminada. La comparación vuelve a los precios originales del pedido.', 'success');
+    } catch (error) {
+      console.error(error);
+      toast(error.message || 'No se pudo quitar la referencia histórica.', 'error');
+    } finally {
+      buttonBusy(E.invoicePriceReferenceClearButton, false);
+    }
   }
 
   function invoiceExtractionLabel(summary, detailed = false) {
@@ -4962,7 +5344,8 @@
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
       .map((order) => {
         const service = serviceById(order.service_id);
-        return `<option value="${ea(order.id)}" ${order.id === selectedId ? 'selected' : ''}>${eh(order.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(order.total_amount))} · ${eh(new Intl.DateTimeFormat('es-AR').format(new Date(order.created_at)))}</option>`;
+        const comparable = invoiceComparisonOrderTotal(order);
+        return `<option value="${ea(order.id)}" ${order.id === selectedId ? 'selected' : ''}>${eh(order.order_code)} · ${eh(service?.name || 'Servicio')} · ${eh(formatCurrency(comparable))} · ${eh(new Intl.DateTimeFormat('es-AR').format(new Date(order.created_at)))}</option>`;
       }).join('');
     E.invoiceOrderSelect.innerHTML = `<option value="">Sin pedido vinculado</option>${options}`;
     E.invoiceOrderSelect.value = selectedId || '';
@@ -4996,10 +5379,12 @@
     const fiscalNote = comparisonBasis === 'subtotal' && summary.invoice_document_total != null
       ? `<small>Total fiscal con impuestos: ${eh(formatCurrency(summary.invoice_document_total))}</small>`
       : '';
+    const reference = invoicePriceReference(order);
+    const referenceNote = reference ? `<div class="invoice-reference-note"><i class="bi bi-clock-history"></i><span>Comparación con lista <strong>${eh(reference.source_file || 'histórica')}</strong>. Pedido original: ${eh(formatCurrency(order.total_amount))}.${number(reference.missing_count) ? ` ${number(reference.missing_count)} artículo${number(reference.missing_count) === 1 ? '' : 's'} sin coincidencia conservaron el precio original.` : ''}</span></div>` : '';
     E.invoiceAnalysisSummary.innerHTML = `<div class="invoice-summary-card is-${invoiceStatusClass(status)}">
-      <div><span class="eyebrow">Resultado</span><h6>${eh(INVOICE_STATUS_LABELS[status] || status)}</h6><p>${eh(totalText)} Pedido ${eh(order.order_code)} · ${eh(service?.name || 'Servicio')}.</p></div>
+      <div><span class="eyebrow">Resultado</span><h6>${eh(INVOICE_STATUS_LABELS[status] || status)}</h6><p>${eh(totalText)} Pedido ${eh(order.order_code)} · ${eh(service?.name || 'Servicio')}.</p>${referenceNote}</div>
       <div class="invoice-summary-metrics"><span><strong>${summary.ok_count || 0}</strong> correctos</span><span><strong>${summary.difference_count || 0}</strong> diferencias</span><span><strong>${summary.missing_count || 0}</strong> faltantes</span><span><strong>${summary.extra_count || 0}</strong> extras</span></div>
-      <div class="invoice-total-compare"><div><span>Pedido</span><strong>${eh(formatCurrency(order.total_amount))}</strong></div><i class="bi bi-arrow-left-right"></i><div><span>${comparisonBasis === 'subtotal' ? 'Subtotal factura' : 'Total factura'}</span><strong>${summary.invoice_total == null ? 'No leído' : eh(formatCurrency(summary.invoice_total))}</strong>${fiscalNote}</div></div>
+      <div class="invoice-total-compare"><div><span>${reference ? 'Referencia pedido' : 'Pedido'}</span><strong>${eh(formatCurrency(summary.order_total ?? order.total_amount))}</strong><small>c/IVA: ${eh(formatCurrency(totalWithVat(summary.order_total ?? order.total_amount)))}</small></div><i class="bi bi-arrow-left-right"></i><div><span>${comparisonBasis === 'subtotal' ? 'Subtotal factura' : 'Total factura'}</span><strong>${summary.invoice_total == null ? 'No leído' : eh(formatCurrency(summary.invoice_total))}</strong>${fiscalNote}</div></div>
     </div>`;
   }
 
@@ -5023,8 +5408,8 @@
         <td><strong>${eh(row.item_name || 'Artículo')}</strong><div class="table-subtitle">${row.sku ? `SKU ${eh(row.sku)}` : 'Sin SKU'}</div>${row.issues?.length ? `<div class="invoice-issues">${row.issues.map((issue) => `<span>${eh(issue)}</span>`).join('')}</div>` : ''}${row.notes?.length ? `<div class="invoice-notes">${row.notes.map((note) => `<span>${eh(note)}</span>`).join('')}</div>` : ''}</td>
         <td>${invoiceValuePair('Cantidad', row.order_quantity, 'qty')}</td>
         <td>${invoiceValuePair('Cantidad', row.invoice_quantity, 'qty')}</td>
-        <td>${invoicePricePair(row.order_unit_price, row.invoice_unit_price)}</td>
-        <td>${invoicePricePair(row.order_line_total, row.invoice_line_total)}</td>
+        <td>${invoicePricePair(row.order_unit_price, row.invoice_unit_price, row.order_unit_price_original, 'Precio unitario')}</td>
+        <td>${invoicePricePair(row.order_line_total, row.invoice_line_total, row.order_line_total_original, 'Importe')}</td>
         <td><span class="badge text-bg-${resultClass}">${eh(resultLabel)}</span></td>
       </tr>`;
     }).join('') || '<tr><td colspan="6"><div class="empty-inline">No hay artículos estructurados para comparar. Revisá el texto extraído o corregí la lectura.</div></td></tr>';
@@ -5035,8 +5420,9 @@
     return `<strong>${kind === 'qty' ? eh(formatQty(value)) : eh(value)}</strong><div class="table-subtitle">${eh(label)}</div>`;
   }
 
-  function invoicePricePair(orderValue, invoiceValue) {
-    return `<div class="invoice-price-pair"><span>Ped.: ${orderValue == null ? '—' : eh(formatCurrency(orderValue))}</span><strong>Fact.: ${invoiceValue == null ? 'No leído' : eh(formatCurrency(invoiceValue))}</strong></div>`;
+  function invoicePricePair(orderValue, invoiceValue, originalValue = null, label = 'Precio') {
+    const changed = originalValue != null && orderValue != null && Math.abs(number(originalValue) - number(orderValue)) > 0.009;
+    return `<div class="invoice-price-pair"><span>${eh(label)} pedido: <strong>${orderValue == null ? '—' : eh(formatCurrency(orderValue))}</strong></span>${changed ? `<small>Original guardado: ${eh(formatCurrency(originalValue))}</small>` : ''}<span>${eh(label)} factura: <strong>${invoiceValue == null ? 'No leído' : eh(formatCurrency(invoiceValue))}</strong></span></div>`;
   }
 
   async function syncSelectedInvoiceComparison(invoice) {
@@ -5357,6 +5743,10 @@
     S.invoiceReadingEditMode = false;
     S.invoiceReadingDraft = [];
     S.invoiceReadingTotalDraft = '';
+    S.invoicePriceReferenceDraft = null;
+    if (E.invoicePriceReferenceFile) E.invoicePriceReferenceFile.value = '';
+    if (E.invoicePriceReferencePreview) E.invoicePriceReferencePreview.classList.add('d-none');
+    if (E.invoicePriceReferenceDraftActions) { E.invoicePriceReferenceDraftActions.classList.add('d-none'); E.invoicePriceReferenceDraftActions.classList.remove('d-flex'); }
     if (E.invoiceReadingTotal) E.invoiceReadingTotal.value = '';
     if (E.invoiceReadingEditPanel) E.invoiceReadingEditPanel.classList.add('d-none');
     if (E.toggleInvoiceReadingEditButton) E.toggleInvoiceReadingEditButton.classList.remove('d-none');
@@ -9684,6 +10074,14 @@
   function formatInputQty(value) {
     const qty = number(value);
     return Number.isInteger(qty) ? String(qty) : String(Math.round(qty * 100) / 100);
+  }
+
+  function vatAmount(subtotal, rate = DEFAULT_VAT_PERCENT) {
+    return roundMoney(number(subtotal) * number(rate) / 100);
+  }
+
+  function totalWithVat(subtotal, rate = DEFAULT_VAT_PERCENT) {
+    return roundMoney(number(subtotal) + vatAmount(subtotal, rate));
   }
 
   function roundMoney(value) {
