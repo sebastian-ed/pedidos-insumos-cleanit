@@ -3546,14 +3546,23 @@
     renderInvoiceSelectionToolbar(filtered);
   }
 
+  function invoiceFinancialDifferences(summary) {
+    const net = summary.order_total;
+    const gross = net == null ? null : totalWithVat(net);
+    const invoiceNet = summary.invoice_total;
+    const invoiceGross = summary.invoice_document_total;
+    const fmt = value => value == null ? 'No leído' : eh(formatCurrency(value));
+    const diff = (a,b) => a == null || b == null ? 'No calculada' : eh(formatSignedCurrency(roundMoney(b-a)));
+    const row = (label,a,b) => `<div class="invoice-financial-row"><strong>${label}</strong><span>Pedido ${fmt(a)} · Factura ${fmt(b)}</span><b>Δ ${diff(a,b)}</b></div>`;
+    return row(summary.invoice_comparison_basis === 'subtotal_estimated' ? 'Sin IVA (factura estimada)' : 'Sin IVA',net,invoiceNet) + row('Total con IVA',gross,invoiceGross);
+  }
+
   function renderInvoiceDifferenceMini(summary) {
-    if (!summary || !['diferencias', 'parcial'].includes(summary.status)) return '';
-    const totalLine = summary.invoice_total == null
-      ? 'Importe comparable no leído'
-      : `Pedido ${formatCurrency(summary.order_total)} · Factura ${formatCurrency(summary.invoice_total)} · Δ ${formatSignedCurrency(summary.total_difference)}`;
+    if (!summary) return '';
+    const totalLine = invoiceFinancialDifferences(summary);
     const differences = (summary.rows || []).filter((row) => row.result === 'difference').slice(0, 3);
     const detail = differences.map((row) => `<div><strong>${eh(row.item_name || row.sku || 'Artículo')}</strong><span>Pedido ${row.order_unit_price == null ? '—' : eh(formatCurrency(row.order_unit_price))} · Factura ${row.invoice_unit_price == null ? 'No leído' : eh(formatCurrency(row.invoice_unit_price))}</span></div>`).join('');
-    return `<div class="invoice-difference-mini"><div class="invoice-difference-total">${eh(totalLine)}</div>${detail}${number(summary.difference_count) > 3 ? `<small>+ ${number(summary.difference_count) - 3} diferencias más</small>` : ''}</div>`;
+    return `<div class="invoice-difference-mini"><div class="invoice-difference-total">${totalLine}</div>${detail}${number(summary.difference_count) > 3 ? `<small>+ ${number(summary.difference_count) - 3} diferencias más</small>` : ''}</div>`;
   }
 
   function renderInvoiceSelectionToolbar(filtered = []) {
@@ -4771,7 +4780,7 @@
     if ((parsed.totalAmount != null || parsed.subtotal != null) && candidateOrderTotal > 0) {
       const comparable = selectInvoiceComparableAmount(parsed, candidateOrderTotal);
       const diffPercent = comparable.value == null ? 100 : Math.abs(number(comparable.value) - candidateOrderTotal) / Math.max(1, candidateOrderTotal) * 100;
-      const basisLabel = comparable.basis === 'subtotal' ? 'subtotal' : 'total';
+      const basisLabel = comparable.basis === 'subtotal' ? 'subtotal' : 'subtotal estimado';
       if (diffPercent <= 0.5) { score += 30; reasons.push(`Importe ${basisLabel} prácticamente exacto`); }
       else if (diffPercent <= 3) { score += 20; reasons.push(`Importe ${basisLabel} cercano`); }
       else if (diffPercent <= 10) { score += 8; reasons.push(`Importe ${basisLabel} aproximado`); }
@@ -4806,14 +4815,9 @@
   function selectInvoiceComparableAmount(source, orderTotal) {
     const total = source?.totalAmount != null ? nullableNumber(source.totalAmount) : nullableNumber(source?.total_amount);
     const subtotal = nullableNumber(source?.subtotal);
-    const orderValue = nullableNumber(orderTotal);
-    const candidates = [
-      { basis: 'total', value: total },
-      { basis: 'subtotal', value: subtotal }
-    ].filter((item) => item.value != null);
-    if (!candidates.length) return { basis: null, value: null };
-    if (orderValue == null) return candidates[0];
-    return candidates.sort((a, b) => Math.abs(a.value - orderValue) - Math.abs(b.value - orderValue))[0];
+    if (subtotal != null) return { basis: 'subtotal', value: subtotal };
+    if (total == null) return { basis: null, value: null };
+    return { basis: 'subtotal_estimated', value: roundMoney(total / 1.21) };
   }
 
   function emptyInvoiceComparison(status = 'pendiente') {
@@ -4865,7 +4869,7 @@
 
   function invoiceComparisonOrderTotal(order, orderItems = itemsForOrder(order.id)) {
     if (!invoicePriceReference(order)) return number(order.total_amount);
-    return roundMoney(orderItems.reduce((sum, item) => sum + comparisonPriceForOrderItem(order, item).line, 0));
+    return roundMoney(number(order.total_amount) + orderItems.reduce((sum, item) => { const price = comparisonPriceForOrderItem(order, item); return sum + (price.overridden ? price.line - price.originalLine : 0); }, 0));
   }
 
   function compareInvoiceAgainstOrder(parsedOrInvoice, order) {
@@ -4908,7 +4912,8 @@
 
     const totalTolerance = moneyTolerance(comparisonOrderTotal);
     const totalDifference = invoiceTotal == null ? null : roundMoney(number(invoiceTotal) - comparisonOrderTotal);
-    const totalOk = totalDifference != null && Math.abs(totalDifference) <= totalTolerance;
+    const grossDifference = invoiceFiscalTotal == null ? null : roundMoney(number(invoiceFiscalTotal) - totalWithVat(comparisonOrderTotal));
+    const totalOk = totalDifference != null && Math.abs(totalDifference) <= totalTolerance && (grossDifference == null || Math.abs(grossDifference) <= moneyTolerance(totalWithVat(comparisonOrderTotal)));
     const missingCount = rows.filter((row) => row.result === 'missing').length;
     const extraCount = rows.filter((row) => row.result === 'extra').length;
     const differenceCount = rows.filter((row) => row.result === 'difference').length;
@@ -4934,6 +4939,7 @@
       invoice_subtotal: invoiceSubtotal == null ? null : number(invoiceSubtotal),
       invoice_comparison_basis: comparableAmount.basis,
       total_difference: totalDifference,
+      gross_difference: grossDifference,
       matched_count: rows.filter((row) => !['missing', 'extra'].includes(row.result)).length,
       ok_count: okCount,
       difference_count: differenceCount,
@@ -5194,55 +5200,16 @@
     buttonBusy(E.invoicePriceReferencePickButton, true, 'Analizando...');
     try {
       const workbook = XLSX.read(await file.arrayBuffer(), { cellDates: false, cellNF: false, cellText: true });
-      let best = null;
-      for (const sheetName of workbook.SheetNames || []) {
-        const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, defval: '', raw: false, blankrows: false });
-        const detection = detectPriceImportStructure(rows);
-        const rank = detection.score + (detection.confident ? 1000 : 0);
-        const bestRank = best ? best.detection.score + (best.detection.confident ? 1000 : 0) : -1;
-        if (!best || rank > bestRank) best = { sheetName, rows, detection };
-      }
-      if (!best || !best.detection.confident) throw new Error('No pude identificar con seguridad las columnas SKU y precio. Usá una lista con encabezados claros, por ejemplo “SKU” y “Precio”.');
-      const { headerRow, skuColumn, priceColumn } = best.detection;
-      const prices = new Map();
-      best.rows.slice(headerRow + 1).forEach((row) => {
-        const sku = spreadsheetSku(row[skuColumn]);
-        const parsed = parseSpreadsheetPrice(row[priceColumn]);
-        if (!sku || !parsed.valid || roundMoney(parsed.value) <= 0) return;
-        const key = skuKey(sku);
-        if (!prices.has(key)) prices.set(key, roundMoney(parsed.value));
+      const sheets = (workbook.SheetNames || []).map(sheetName => {
+        const sheet = workbook.Sheets[sheetName];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: false, blankrows: true });
+        const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: true, blankrows: true });
+        return { sheetName, rows, rawRows, detection: detectPriceImportStructure(rows) };
       });
-      const items = itemsForOrder(order.id);
-      const referenceItems = {};
-      const preview = [];
-      let applied = 0;
-      let missing = 0;
-      items.forEach((item) => {
-        const sku = spreadsheetSku(item.item_sku);
-        const listPrice = sku ? prices.get(skuKey(sku)) : null;
-        if (listPrice == null) {
-          missing += 1;
-          preview.push({ item, matched: false });
-          return;
-        }
-        const discountPercent = number(item.discount_percent) || (order.pickup_at_naon === true ? number(order.discount_percent_snapshot || NAON_DISCOUNT_PERCENT) : 0);
-        const finalUnit = roundMoney(listPrice * (1 - discountPercent / 100));
-        referenceItems[item.id] = { sku: item.item_sku || '', list_unit_price: listPrice, final_unit_price: finalUnit, discount_percent: discountPercent };
-        applied += 1;
-        preview.push({ item, matched: true, listPrice, finalUnit, discountPercent });
-      });
-      if (!applied) throw new Error('Ningún SKU del pedido coincide con la lista seleccionada.');
-      const reference = {
-        source_file: file.name,
-        source_sheet: best.sheetName,
-        header_row: headerRow + 1,
-        applied_at: new Date().toISOString(),
-        applied_count: applied,
-        missing_count: missing,
-        items: referenceItems
-      };
-      S.invoicePriceReferenceDraft = { orderId: order.id, reference, preview };
-      renderInvoicePriceReferencePreview(order);
+      if (!sheets.length) throw new Error('La lista está vacía.');
+      const ranked = sheets.map((sheet,index) => ({index,rank:sheet.detection.score + (sheet.detection.confident ? 1000 : 0)})).sort((a,b)=>b.rank-a.rank);
+      S.invoicePriceReferenceDraft = { orderId: order.id, fileName: file.name, sheets, sheetIndex: ranked[0].index, mode: '', reference: null, preview: [] };
+      configureInvoiceReferenceSheet(order);
     } catch (error) {
       console.error(error);
       clearInvoicePriceReferenceDraft();
@@ -5252,19 +5219,77 @@
     }
   }
 
+  function configureInvoiceReferenceSheet(order) {
+    const draft = S.invoicePriceReferenceDraft;
+    const sheet = draft.sheets[draft.sheetIndex];
+    draft.headerRow = sheet.detection.headerRow;
+    draft.skuColumn = sheet.detection.skuColumn;
+    draft.priceColumn = sheet.detection.priceColumn;
+    renderInvoicePriceReferencePreview(order);
+  }
+
+  function rebuildInvoiceReference(order) {
+    const draft = S.invoicePriceReferenceDraft;
+    const sheet = draft.sheets[draft.sheetIndex];
+    const prices = new Map(), conflicts = new Set();
+    sheet.rows.slice(draft.headerRow + 1).forEach((row,index) => {
+      const key = skuKey(row[draft.skuColumn]);
+      const raw = sheet.rawRows[draft.headerRow + 1 + index]?.[draft.priceColumn];
+      const parsed = parseSpreadsheetPrice(typeof raw === 'number' ? raw : row[draft.priceColumn]);
+      if (!key || !parsed.valid || parsed.value <= 0) return;
+      if (prices.has(key) && prices.get(key) !== parsed.value) conflicts.add(key);
+      prices.set(key, parsed.value);
+    });
+    const items = itemsForOrder(order.id), referenceItems = {};
+    let applied = 0, missing = 0;
+    draft.preview = items.map(item => {
+      const key = skuKey(item.item_sku), listPrice = prices.get(key);
+      const matched = Boolean(key && listPrice != null && !conflicts.has(key) && draft.mode && draft.skuColumn >= 0 && draft.priceColumn >= 0 && draft.skuColumn !== draft.priceColumn);
+      if (!matched) { missing++; return {item,matched:false,reason: conflicts.has(key) ? 'SKU duplicado con precios distintos' : 'Conserva original'}; }
+      const discountPercent = order.pickup_at_naon === true ? (item.discount_percent == null ? number(order.discount_percent_snapshot ?? NAON_DISCOUNT_PERCENT) : number(item.discount_percent)) : 0;
+      const netPrice = ['gross','gross_net'].includes(draft.mode) ? roundMoney(listPrice / 1.21) : listPrice;
+      const effectiveDiscount = ['net','gross_net'].includes(draft.mode) ? 0 : discountPercent;
+      const finalUnit = roundMoney(netPrice * (1-effectiveDiscount/100));
+      referenceItems[item.id] = {sku:item.item_sku || '',list_unit_price: ['net','gross_net'].includes(draft.mode) && discountPercent > 0 && discountPercent < 100 ? roundMoney(finalUnit/(1-discountPercent/100)) : netPrice,final_unit_price:finalUnit,discount_percent:effectiveDiscount};
+      applied++;
+      return {item,matched:true,listPrice,finalUnit,discountPercent:effectiveDiscount};
+    });
+    draft.reference = {source_file:draft.fileName,source_sheet:sheet.sheetName,header_row:draft.headerRow+1,price_column:draft.priceColumn+1,price_header:String(sheet.rows[draft.headerRow]?.[draft.priceColumn] || ''),price_mode:draft.mode,applied_at:new Date().toISOString(),applied_count:applied,missing_count:missing,items:referenceItems};
+  }
+
   function renderInvoicePriceReferencePreview(order) {
     const draft = S.invoicePriceReferenceDraft;
     if (!draft || draft.orderId !== order.id) return;
-    const matchedTotal = roundMoney(draft.preview.reduce((sum, row) => sum + (row.matched ? roundMoney(number(row.item.quantity) * row.finalUnit) : number(row.item.line_total)), 0));
+    rebuildInvoiceReference(order);
+    const sheet = draft.sheets[draft.sheetIndex];
+    const header = sheet.rows[draft.headerRow] || [];
+    const options = (selected) => '<option value="-1">Seleccionar</option>' + Array.from({length:Math.max(header.length, ...sheet.rows.slice(draft.headerRow,draft.headerRow+5).map(r=>r.length))},(_,i)=>`<option value="${i}" ${i===selected?'selected':''}>${columnLetter(i)} · ${eh(header[i] || 'Sin encabezado')}</option>`).join('');
+    const original = number(order.total_amount);
+    const matchedTotal = roundMoney(original + draft.preview.reduce((sum,row)=>sum+(row.matched?roundMoney(number(row.item.quantity)*row.finalUnit)-number(row.item.line_total):0),0));
+    const invoice = invoiceById(S.selectedInvoiceId);
+    const invoiceNet = invoiceNetValue(invoice).net;
     E.invoicePriceReferencePreview.classList.remove('d-none');
     E.invoicePriceReferenceDraftActions.classList.remove('d-none');
     E.invoicePriceReferenceDraftActions.classList.add('d-flex');
-    E.invoicePriceReferencePreview.innerHTML = `<div class="invoice-price-reference-preview-head"><div><strong>${eh(draft.reference.source_file)}</strong><span>${eh(draft.reference.source_sheet)} · ${draft.reference.applied_count} coincidencias · ${draft.reference.missing_count} sin coincidencia</span></div><div><span>Subtotal de referencia</span><strong>${eh(formatCurrency(matchedTotal))}</strong><small>Total c/IVA: ${eh(formatCurrency(totalWithVat(matchedTotal)))}</small></div></div><div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Insumo</th><th>SKU</th><th>Pedido original</th><th>Lista</th><th>Referencia para factura</th><th>Estado</th></tr></thead><tbody>${draft.preview.map((row) => `<tr><td><strong>${eh(row.item.item_name)}</strong></td><td>${eh(row.item.item_sku || '—')}</td><td>${eh(formatCurrency(row.item.unit_price))}</td><td>${row.matched ? eh(formatCurrency(row.listPrice)) : '—'}</td><td>${row.matched ? `${eh(formatCurrency(row.finalUnit))}${row.discountPercent ? `<small class="d-block text-secondary">${eh(formatPercent(row.discountPercent))} desc.</small>` : ''}` : eh(formatCurrency(row.item.unit_price))}</td><td>${row.matched ? '<span class="badge text-bg-success">Coincide</span>' : '<span class="badge text-bg-warning">Conserva original</span>'}</td></tr>`).join('')}</tbody></table></div>`;
+    E.invoicePriceReferenceApplyButton.disabled = !draft.reference.applied_count || !draft.mode;
+    E.invoicePriceReferencePreview.innerHTML = `<div class="p-3 border-bottom"><strong>${eh(draft.fileName)}</strong><div class="row g-2 mt-1"><div class="col-md-3"><label>Hoja</label><select class="form-select form-select-sm" data-ref-field="sheetIndex">${draft.sheets.map((sh,i)=>`<option value="${i}" ${i===draft.sheetIndex?'selected':''}>${eh(sh.sheetName)}</option>`).join('')}</select></div><div class="col-md-2"><label>Fila encabezado</label><input type="number" min="1" max="${sheet.rows.length}" value="${draft.headerRow+1}" class="form-control form-control-sm" data-ref-field="headerRow"></div><div class="col-md-3"><label>Columna SKU</label><select class="form-select form-select-sm" data-ref-field="skuColumn">${options(draft.skuColumn)}</select></div><div class="col-md-4"><label>Columna precio unitario</label><select class="form-select form-select-sm" data-ref-field="priceColumn">${options(draft.priceColumn)}</select></div><div class="col-12"><label>Tipo de precio de la lista (obligatorio)</label><select class="form-select form-select-sm" data-ref-field="mode"><option value="">Seleccionar</option><option value="list" ${draft.mode==='list'?'selected':''}>Sin IVA, antes del descuento Naón</option><option value="net" ${draft.mode==='net'?'selected':''}>Sin IVA, descuento ya incluido / no aplicar otro descuento</option><option value="gross" ${draft.mode==='gross'?'selected':''}>Con IVA 21%, antes del descuento Naón</option><option value="gross_net" ${draft.mode==='gross_net'?'selected':''}>Con IVA 21%, descuento ya incluido / no aplicar otro</option></select></div></div></div><div class="invoice-price-reference-preview-head"><div><strong>Original: ${eh(formatCurrency(original))}</strong><span>${draft.reference.applied_count} coincidencias · ${draft.reference.missing_count} conservan original</span><span>Variación: ${eh(formatSignedCurrency(matchedTotal-original))}</span></div><div><strong>Referencia: ${eh(formatCurrency(matchedTotal))}</strong><small>Total c/IVA: ${eh(formatCurrency(totalWithVat(matchedTotal)))}</small><small>Factura sin IVA: ${invoiceNet==null?'No leído':eh(formatCurrency(invoiceNet))} · Δ ${invoiceNet==null?'—':eh(formatSignedCurrency(invoiceNet-matchedTotal))}</small></div></div>${matchedTotal<original-0.01?'<div class="alert alert-warning m-2">La referencia reduce el subtotal original. Verificá la columna, el descuento y los precios antes de aplicar.</div>':''}<div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Insumo / SKU</th><th>Cantidad</th><th>Original unit.</th><th>Lista unit.</th><th>Referencia unit.</th><th>Variación de línea</th></tr></thead><tbody>${draft.preview.map(row=>`<tr><td><strong>${eh(row.item.item_name)}</strong><small class="d-block">${eh(row.item.item_sku || '—')}</small></td><td>${eh(formatQty(row.item.quantity))}</td><td>${eh(formatCurrency(row.item.unit_price))}</td><td>${row.matched?eh(formatCurrency(row.listPrice)):'—'}</td><td>${row.matched?eh(formatCurrency(row.finalUnit))+'<small class="d-block">Descuento aplicado: '+eh(formatPercent(row.discountPercent))+'</small>':eh(row.reason)}</td><td>${row.matched?eh(formatSignedCurrency(roundMoney(number(row.item.quantity)*row.finalUnit)-number(row.item.line_total))):'—'}</td></tr>`).join('')}</tbody></table></div>`;
+    E.invoicePriceReferencePreview.querySelectorAll('[data-ref-field]').forEach(el=>el.addEventListener('change',()=>{
+      const field=el.dataset.refField;
+      draft[field]=field==='mode'?el.value:field==='headerRow'?Math.max(0,Math.min(sheet.rows.length-1,Number(el.value)-1)):Number(el.value);
+      if(field==='sheetIndex'){configureInvoiceReferenceSheet(order);return;}
+      if(field==='headerRow'){const d=detectColumnsInHeader(sheet.rows[draft.headerRow]||[]);draft.skuColumn=d.skuColumn;draft.priceColumn=d.priceColumn;}
+      renderInvoicePriceReferencePreview(order);
+    }));
   }
 
   async function applyInvoicePriceReferenceDraft() {
     const draft = S.invoicePriceReferenceDraft;
-    if (!draft || !isFullAdmin()) return;
+    if (!draft || !isFullAdmin() || !draft.reference?.applied_count || !draft.mode) return;
+    const order = S.orders.find(item=>item.id===draft.orderId);
+    const invoice = invoiceById(S.selectedInvoiceId);
+    if (!order || invoice?.matched_order_id !== order.id) return;
+    const delta = roundMoney(draft.preview.reduce((sum,row)=>sum+(row.matched?roundMoney(number(row.item.quantity)*row.finalUnit)-number(row.item.line_total):0),0));
+    if (delta < -0.01 && !confirm(`La lista reduce el subtotal en ${formatCurrency(-delta)}. ¿Confirmás que la columna y los descuentos son correctos?`)) return;
     buttonBusy(E.invoicePriceReferenceApplyButton, true, 'Aplicando...');
     try {
       const { error } = await S.sb.rpc('admin_set_order_invoice_price_reference', { p_order_id: draft.orderId, p_reference: draft.reference });
@@ -5371,8 +5396,8 @@
       E.invoiceAnalysisSummary.innerHTML = `<div class="invoice-summary-card is-${invoiceStatusClass(status)}"><div><span class="eyebrow">Resultado</span><h6>${eh(INVOICE_STATUS_LABELS[status] || status)}</h6><p>No se pudo vincular esta factura con un pedido de manera confiable. Seleccioná uno para comparar.</p></div></div>`;
       return;
     }
-    const comparisonBasis = summary.invoice_comparison_basis === 'subtotal' ? 'subtotal' : 'total';
-    const basisLabel = comparisonBasis === 'subtotal' ? 'subtotal de la factura' : 'total de la factura';
+    const comparisonBasis = summary.invoice_comparison_basis === 'subtotal_estimated' ? 'subtotal estimado' : 'subtotal';
+    const basisLabel = `${comparisonBasis} de la factura`;
     const totalText = summary.invoice_total == null
       ? 'No se pudo leer un importe comparable de la factura.'
       : (summary.total_ok ? `El ${basisLabel} coincide.` : `Diferencia contra el ${basisLabel}: ${formatSignedCurrency(summary.total_difference)}.`);
@@ -5384,7 +5409,8 @@
     E.invoiceAnalysisSummary.innerHTML = `<div class="invoice-summary-card is-${invoiceStatusClass(status)}">
       <div><span class="eyebrow">Resultado</span><h6>${eh(INVOICE_STATUS_LABELS[status] || status)}</h6><p>${eh(totalText)} Pedido ${eh(order.order_code)} · ${eh(service?.name || 'Servicio')}.</p>${referenceNote}</div>
       <div class="invoice-summary-metrics"><span><strong>${summary.ok_count || 0}</strong> correctos</span><span><strong>${summary.difference_count || 0}</strong> diferencias</span><span><strong>${summary.missing_count || 0}</strong> faltantes</span><span><strong>${summary.extra_count || 0}</strong> extras</span></div>
-      <div class="invoice-total-compare"><div><span>${reference ? 'Referencia pedido' : 'Pedido'}</span><strong>${eh(formatCurrency(summary.order_total ?? order.total_amount))}</strong><small>c/IVA: ${eh(formatCurrency(totalWithVat(summary.order_total ?? order.total_amount)))}</small></div><i class="bi bi-arrow-left-right"></i><div><span>${comparisonBasis === 'subtotal' ? 'Subtotal factura' : 'Total factura'}</span><strong>${summary.invoice_total == null ? 'No leído' : eh(formatCurrency(summary.invoice_total))}</strong>${fiscalNote}</div></div>
+      <div class="invoice-total-compare"><div><span>${reference ? 'Referencia pedido' : 'Pedido'}</span><strong>${eh(formatCurrency(summary.order_total ?? order.total_amount))}</strong><small>c/IVA: ${eh(formatCurrency(totalWithVat(summary.order_total ?? order.total_amount)))}</small></div><i class="bi bi-arrow-left-right"></i><div><span>${comparisonBasis === 'subtotal' ? 'Subtotal factura' : 'Subtotal factura estimado'}</span><strong>${summary.invoice_total == null ? 'No leído' : eh(formatCurrency(summary.invoice_total))}</strong>${fiscalNote}</div></div>
+      <div class="invoice-difference-mini">${invoiceFinancialDifferences(summary)}</div>
     </div>`;
   }
 
@@ -5430,7 +5456,7 @@
     if (!order) return;
     const comparison = compareInvoiceAgainstOrder(invoice, order);
     const stored = normalizeInvoiceComparisonSummary(invoice.comparison_summary, invoice.comparison_status);
-    const changed = invoice.comparison_status !== comparison.status || JSON.stringify(stored.rows) !== JSON.stringify(comparison.rows) || stored.invoice_total !== comparison.invoice_total || stored.order_total !== comparison.order_total;
+    const changed = invoice.comparison_status !== comparison.status || JSON.stringify(stored.rows) !== JSON.stringify(comparison.rows) || stored.invoice_total !== comparison.invoice_total || stored.order_total !== comparison.order_total || stored.gross_difference !== comparison.gross_difference;
     if (!changed) return;
     invoice.comparison_status = comparison.status;
     invoice.comparison_summary = comparison;
