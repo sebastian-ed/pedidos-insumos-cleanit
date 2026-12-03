@@ -290,6 +290,8 @@
     E.invoiceSelectAll.addEventListener('change', toggleVisibleInvoiceSelections);
     E.deleteSelectedInvoicesButton.addEventListener('click', deleteSelectedInvoices);
     E.clearInvoiceSelectionButton.addEventListener('click', clearInvoiceSelection);
+    E.exportSelectedInvoicesPdf.addEventListener('click', () => exportSelectedInvoices('pdf'));
+    E.exportSelectedInvoicesXlsx.addEventListener('click', () => exportSelectedInvoices('xlsx'));
     E.openInvoiceVatReconciliationButton.addEventListener('click', openInvoiceVatReconciliation);
     E.invoiceVatGrossInput.addEventListener('input', renderInvoiceVatCalculator);
     E.invoiceVatRateInput.addEventListener('input', renderInvoiceVatCalculator);
@@ -3604,6 +3606,104 @@
   function clearInvoiceSelection() {
     S.invoiceSelected.clear();
     renderInvoices();
+  }
+
+  function selectedInvoiceExportRows() {
+    return S.invoices.filter(invoice => S.invoiceSelected.has(invoice.id)).map(invoice => {
+      const order = S.orders.find(item => item.id === invoice.matched_order_id);
+      const summary = order ? compareInvoiceAgainstOrder(invoice, order) : null;
+      const net = nullableNumber(summary?.order_total);
+      const expected = net == null ? null : totalWithVat(net);
+      const actual = nullableNumber(invoice.total_amount);
+      const delta = expected == null || actual == null ? null : roundMoney(actual - expected);
+      const status = INVOICE_STATUS_LABELS[summary?.status || invoice.comparison_status] || 'Pendiente';
+      const fmt = v => v == null ? 'No leído / no disponible' : formatCurrency(v);
+      const qty = v => v == null ? 'No leído' : String(v);
+      const notes = [];
+      if (!order) notes.push('Sin pedido vinculado.');
+      if (actual == null) notes.push('Total de factura no leído.');
+      if (summary?.invoice_price_reference_active) notes.push(`Lista histórica: ${summary.invoice_price_reference_source || 'aplicada'}. Pedido original con IVA: ${fmt(totalWithVat(summary.order_total_original))}.`);
+      for (const line of summary?.rows || []) {
+        if (line.result === 'ok') continue;
+        const issues = [...(line.issues || []), ...(line.notes || [])];
+        notes.push(`${line.item_name || line.sku || 'Artículo'}${line.sku ? ` (${line.sku})` : ''}\nPrecio unitario sin IVA: Pedido ${fmt(line.order_unit_price)} / Factura ${fmt(line.invoice_unit_price)}${line.order_quantity !== line.invoice_quantity ? `\nCantidad: Pedido ${qty(line.order_quantity)} / Factura ${qty(line.invoice_quantity)}` : ''}\nImporte línea sin IVA: Pedido ${fmt(line.order_line_total)} / Factura ${fmt(line.invoice_line_total)}${issues.length ? `\n${issues.join('; ')}` : ''}`);
+      }
+      if (delta != null && delta !== 0 && !notes.length) notes.push('Diferencia de total sin detalle de artículos detectado.');
+      return { invoice: invoice.invoice_number || invoice.file_name || 'Sin número', date: invoice.invoice_date || '', supplier: invoice.supplier_name || '', order: order?.order_code || 'Sin vincular', service: order ? serviceById(order.service_id)?.name || '' : '', period: order ? orderAccountingPeriodKey(order) || '' : '', expected, actual, delta, status, notes: notes.join('\n\n') || 'Sin diferencias de artículos detectadas.' };
+    });
+  }
+
+  function exportSelectedInvoices(format) {
+    if (!isFullAdmin()) return;
+    const includeNotes = E.invoiceExportObservations.checked;
+    const button = format === 'pdf' ? E.exportSelectedInvoicesPdf : E.exportSelectedInvoicesXlsx;
+    if (!S.invoiceSelected.size) return toast('Seleccioná al menos una factura.', 'error');
+    if (format === 'pdf' ? !window.jspdf?.jsPDF : !window.XLSX) return toast('No se pudo cargar el generador. Revisá la conexión.', 'error');
+    buttonBusy(button, true, 'Generando...');
+    try {
+      const rows = selectedInvoiceExportRows();
+      if (!rows.length) return toast('No hay facturas seleccionadas.', 'error');
+      const stamp = localDateKey(new Date()).replaceAll('-', '');
+      const file = `Control_Facturas_CleanIt_${stamp}`;
+      if (format === 'xlsx') {
+        const header = ['Factura','Fecha','Proveedor','Pedido','Servicio','Mes imputado','Pedido con IVA','Factura con IVA','Diferencia con IVA','Resultado'];
+        if (includeNotes) header.push('Observaciones (artículos sin IVA)');
+        const data = rows.map(r => [r.invoice,r.date,r.supplier,r.order,r.service,r.period,r.expected,r.actual,r.delta,r.status,...(includeNotes ? [r.notes] : [])]);
+        const ws = XLSX.utils.aoa_to_sheet([header,...data]);
+        ws['!cols'] = [24,14,24,17,34,15,21,21,21,23,...(includeNotes ? [85] : [])].map(wch => ({wch}));
+        ws['!autofilter'] = {ref: ws['!ref']};
+        rows.forEach((r,i) => ['G','H','I'].forEach(col => { const cell = ws[`${col}${i+2}`]; if (cell?.t === 'n') cell.z = '"$" #,##0.00;[Red]-"$" #,##0.00'; }));
+        if (includeNotes) ws['!rows'] = [{hpt: 24},...rows.map(r => ({hpt: Math.min(409,Math.max(30,r.notes.split('\n').reduce((n,line)=>n+Math.max(1,Math.ceil(line.length/85)),0)*14))}))];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb,ws,'Control de facturas');
+        XLSX.writeFile(wb,`${file}.xlsx`);
+      } else {
+        const doc = new window.jspdf.jsPDF({orientation:'landscape',unit:'mm',format:'a4',compress:true});
+        const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), L = 10, R = W-10;
+        const widths = includeNotes ? [52,32,32,32,25,104] : [85,48,48,48,48];
+        const labels = ['Factura / pedido / servicio','Pedido con IVA','Factura con IVA','Diferencia','Resultado',...(includeNotes ? ['Observaciones (artículos sin IVA)'] : [])];
+        let y, page = 0;
+        const font = (style,size) => {doc.setFont('helvetica',style);doc.setFontSize(size);};
+        const money = n => n == null ? 'No disponible' : pdfMoney(n);
+        const signed = n => n == null ? 'No calculada' : (n > 0 ? '+' : '') + pdfMoney(n);
+        const startPage = () => {
+          if (page) doc.addPage(); page++;
+          font('bold',16); doc.setTextColor(18,43,78); doc.text('CLEAN IT | Control de facturas',L,16);
+          font('normal',8);doc.setTextColor(90);doc.text(`${rows.length} facturas seleccionadas | Diferencia = factura - pedido | Pedido con IVA 21%`,L,22);
+          doc.text(`Generado: ${pdfSafeText(new Date().toLocaleString('es-AR'))} | Página ${page}`,L,H-6);
+          y=28;doc.setFillColor(18,43,78);doc.rect(L,y,R-L,9,'F');font('bold',8);doc.setTextColor(255);
+          let x=L;labels.forEach((label,i)=>{doc.text(label,x+2,y+5.8);x+=widths[i];});y+=9;
+        };
+        startPage();
+        rows.forEach((r,index) => {
+          font('normal',8);
+          const values = [[r.invoice,r.date,r.supplier,r.order,r.service,r.period].filter(Boolean).join('\n'),money(r.expected),money(r.actual),signed(r.delta),r.status,...(includeNotes ? [r.notes] : [])];
+          const lines = values.map((v,i)=>doc.splitTextToSize(pdfSafeText(v),widths[i]-4));
+          const count = Math.max(...lines.map(a=>a.length));
+          let offset=0;
+          while(offset<count) {
+            if(H-14-y<14) startPage();
+            const take=Math.min(count-offset,Math.floor((H-14-y-5)/3.8));
+            const height=Math.max(10,take*3.8+5);
+            if(index%2===0){doc.setFillColor(245,248,252);doc.rect(L,y,R-L,height,'F');}
+            let x=L;
+            lines.forEach((a,i)=>{
+              font(i===3?'bold':'normal',8);
+              doc.setTextColor(i===3 && r.delta!=null && r.delta!==0 ? 175:30,i===3 && r.delta!=null && r.delta!==0 ? 35:40,i===3 && r.delta!=null && r.delta!==0 ? 35:55);
+              const part=a.slice(offset,offset+take);
+              if(offset && i===0 && !part.length) part.push(...doc.splitTextToSize(pdfSafeText(`${r.invoice} (continúa)`),widths[i]-4).slice(0,take));
+              if(part.length) doc.text(part,x+(i>=1&&i<=3?widths[i]-2:2),y+4.5,{align:i>=1&&i<=3?'right':'left',lineHeightFactor:1.3465});
+              x+=widths[i];
+            });
+            doc.setDrawColor(220);doc.line(L,y+height,R,y+height);y+=height;offset+=take;
+            if(offset<count) startPage();
+          }
+        });
+        doc.save(`${file}.pdf`);
+      }
+      toast(`Exportación generada con ${rows.length} factura(s).`,'success');
+    } catch(error) { console.error(error);toast(error.message || 'No se pudo exportar.','error'); }
+    finally { buttonBusy(button,false); }
   }
 
   async function deleteSelectedInvoices() {
