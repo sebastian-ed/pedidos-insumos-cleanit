@@ -3620,7 +3620,7 @@
       const fmt = v => v == null ? 'No leído / no disponible' : formatCurrency(v);
       const qty = v => v == null ? 'No leído' : String(v);
       const notes = [];
-      if (!order) notes.push('Sin pedido vinculado.');
+      if (!order) notes.push(invoice.matched_order_id ? 'Pedido vinculado no disponible en los datos cargados.' : 'Sin pedido asignado.');
       if (actual == null) notes.push('Total de factura no leído.');
       if (summary?.invoice_price_reference_active) notes.push(`Lista histórica: ${summary.invoice_price_reference_source || 'aplicada'}. Pedido original con IVA: ${fmt(totalWithVat(summary.order_total_original))}.`);
       for (const line of summary?.rows || []) {
@@ -3629,7 +3629,7 @@
         notes.push(`${line.item_name || line.sku || 'Artículo'}${line.sku ? ` (${line.sku})` : ''}\nPrecio unitario sin IVA: Pedido ${fmt(line.order_unit_price)} / Factura ${fmt(line.invoice_unit_price)}${line.order_quantity !== line.invoice_quantity ? `\nCantidad: Pedido ${qty(line.order_quantity)} / Factura ${qty(line.invoice_quantity)}` : ''}\nImporte línea sin IVA: Pedido ${fmt(line.order_line_total)} / Factura ${fmt(line.invoice_line_total)}${issues.length ? `\n${issues.join('; ')}` : ''}`);
       }
       if (delta != null && delta !== 0 && !notes.length) notes.push('Diferencia de total sin detalle de artículos detectado.');
-      return { invoice: invoice.invoice_number || invoice.file_name || 'Sin número', date: invoice.invoice_date || '', supplier: invoice.supplier_name || '', order: order?.order_code || 'Sin vincular', service: order ? serviceById(order.service_id)?.name || '' : '', period: order ? orderAccountingPeriodKey(order) || '' : '', expected, actual, delta, status, notes: notes.join('\n\n') || 'Sin diferencias de artículos detectadas.' };
+      return { invoice: invoice.invoice_number || invoice.file_name || 'Sin número', date: invoice.invoice_date || '', supplier: invoice.supplier_name || '', order: order?.order_code || (invoice.matched_order_id ? 'Pedido vinculado no disponible' : 'Sin pedido asignado'), hasOrderLink: Boolean(invoice.matched_order_id), service: order ? serviceById(order.service_id)?.name || '' : '', period: order ? orderAccountingPeriodKey(order) || '' : '', expected, actual, delta, status, notes: notes.join('\n\n') || 'Sin diferencias de artículos detectadas.' };
     });
   }
 
@@ -3646,11 +3646,11 @@
       const stamp = localDateKey(new Date()).replaceAll('-', '');
       const file = `Control_Facturas_CleanIt_${stamp}`;
       if (format === 'xlsx') {
-        const header = ['Factura','Fecha','Proveedor','Pedido','Servicio','Mes imputado','Pedido con IVA','Factura con IVA','Diferencia con IVA','Resultado'];
+        const header = ['Factura','Fecha','Proveedor','Pedido asociado','Servicio','Mes imputado','Pedido con IVA','Factura con IVA','Diferencia con IVA','Resultado'];
         if (includeNotes) header.push('Observaciones (artículos sin IVA)');
         const data = rows.map(r => [r.invoice,r.date,r.supplier,r.order,r.service,r.period,r.expected,r.actual,r.delta,r.status,...(includeNotes ? [r.notes] : [])]);
         const ws = XLSX.utils.aoa_to_sheet([header,...data]);
-        ws['!cols'] = [24,14,24,17,34,15,21,21,21,23,...(includeNotes ? [85] : [])].map(wch => ({wch}));
+        ws['!cols'] = [24,14,24,35,34,15,21,21,21,23,...(includeNotes ? [85] : [])].map(wch => ({wch}));
         ws['!autofilter'] = {ref: ws['!ref']};
         rows.forEach((r,i) => ['G','H','I'].forEach(col => { const cell = ws[`${col}${i+2}`]; if (cell?.t === 'n') cell.z = '"$" #,##0.00;[Red]-"$" #,##0.00'; }));
         if (includeNotes) ws['!rows'] = [{hpt: 24},...rows.map(r => ({hpt: Math.min(409,Math.max(30,r.notes.split('\n').reduce((n,line)=>n+Math.max(1,Math.ceil(line.length/85)),0)*14))}))];
@@ -3661,7 +3661,7 @@
         const doc = new window.jspdf.jsPDF({orientation:'landscape',unit:'mm',format:'a4',compress:true});
         const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), L = 10, R = W-10;
         const widths = includeNotes ? [52,32,32,32,25,104] : [85,48,48,48,48];
-        const labels = ['Factura / pedido / servicio','Pedido con IVA','Factura con IVA','Diferencia','Resultado',...(includeNotes ? ['Observaciones (artículos sin IVA)'] : [])];
+        const labels = ['Pedido / factura / servicio','Pedido con IVA','Factura con IVA','Diferencia','Resultado',...(includeNotes ? ['Observaciones (artículos sin IVA)'] : [])];
         let y, page = 0;
         const font = (style,size) => {doc.setFont('helvetica',style);doc.setFontSize(size);};
         const money = n => n == null ? 'No disponible' : pdfMoney(n);
@@ -3677,8 +3677,12 @@
         startPage();
         rows.forEach((r,index) => {
           font('normal',8);
-          const values = [[r.invoice,r.date,r.supplier,r.order,r.service,r.period].filter(Boolean).join('\n'),money(r.expected),money(r.actual),signed(r.delta),r.status,...(includeNotes ? [r.notes] : [])];
+          const orderHeading = r.hasOrderLink ? `PEDIDO: ${r.order}` : 'SIN PEDIDO ASIGNADO';
+          const values = [[`Factura: ${r.invoice}`,r.date,r.supplier,r.service,r.period].filter(Boolean).join('\n'),money(r.expected),money(r.actual),signed(r.delta),r.status,...(includeNotes ? [r.notes] : [])];
           const lines = values.map((v,i)=>doc.splitTextToSize(pdfSafeText(v),widths[i]-4));
+          font('bold',8);
+          const headingLines = doc.splitTextToSize(pdfSafeText(orderHeading),widths[0]-4);
+          lines[0] = [...headingLines,...lines[0]];
           const count = Math.max(...lines.map(a=>a.length));
           let offset=0;
           while(offset<count) {
@@ -3691,8 +3695,19 @@
               font(i===3?'bold':'normal',8);
               doc.setTextColor(i===3 && r.delta!=null && r.delta!==0 ? 175:30,i===3 && r.delta!=null && r.delta!==0 ? 35:40,i===3 && r.delta!=null && r.delta!==0 ? 35:55);
               const part=a.slice(offset,offset+take);
-              if(offset && i===0 && !part.length) part.push(...doc.splitTextToSize(pdfSafeText(`${r.invoice} (continúa)`),widths[i]-4).slice(0,take));
-              if(part.length) doc.text(part,x+(i>=1&&i<=3?widths[i]-2:2),y+4.5,{align:i>=1&&i<=3?'right':'left',lineHeightFactor:1.3465});
+              if (i===0) {
+                if (offset && !part.length) {
+                  font('bold',8); doc.setTextColor(r.hasOrderLink ? 18 : 175, r.hasOrderLink ? 43 : 35, r.hasOrderLink ? 78 : 35);
+                  doc.text(headingLines.slice(0,take),x+2,y+4.5,{lineHeightFactor:1.3465});
+                } else {
+                  part.forEach((line,j)=>{
+                    const heading = offset+j < headingLines.length;
+                    font(heading?'bold':'normal',8);
+                    doc.setTextColor(heading?(r.hasOrderLink?18:175):30,heading?(r.hasOrderLink?43:35):40,heading?(r.hasOrderLink?78:35):55);
+                    doc.text(line,x+2,y+4.5+j*3.8);
+                  });
+                }
+              } else if(part.length) doc.text(part,x+(i>=1&&i<=3?widths[i]-2:2),y+4.5,{align:i>=1&&i<=3?'right':'left',lineHeightFactor:1.3465});
               x+=widths[i];
             });
             doc.setDrawColor(220);doc.line(L,y+height,R,y+height);y+=height;offset+=take;
