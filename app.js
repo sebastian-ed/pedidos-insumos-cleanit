@@ -260,6 +260,14 @@
     E.ordersStatusFilter.addEventListener('change', renderOrders);
     E.ordersPriorityFilter.addEventListener('change', renderOrders);
     E.ordersAccountingFilter.addEventListener('change', renderOrders);
+    document.getElementById('ordersBudgetMode').addEventListener('change', () => renderOrdersBudgetSummary());
+    document.getElementById('ordersBudgetSelected').addEventListener('change', () => renderOrdersBudgetSummary());
+    document.getElementById('ordersBudgetCards').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-orders-budget-category]');
+      if (!button) return;
+      S.ordersBudgetCategory = S.ordersBudgetCategory === button.dataset.ordersBudgetCategory ? '' : button.dataset.ordersBudgetCategory;
+      renderOrdersBudgetSummary();
+    });
     E.ordersAssignPeriod.addEventListener('change', () => renderOrdersPdfToolbar());
     E.ordersTableBody.addEventListener('change', handleOrderPdfSelectionChange);
     E.assignOrdersPeriodButton.addEventListener('click', assignSelectedOrdersAccountingPeriod);
@@ -1682,7 +1690,72 @@
     renderOrdersPdfToolbar(filtered);
   }
 
+  // Summary only: never writes orders, prices, billing or operational limits.
+  function ordersBudgetSummaryRows(orders, mode) {
+    const valid = orders.filter(order => order.status !== 'cancelado');
+    const groups = new Map();
+    for (const order of valid) {
+      const month = orderAccountingPeriodKey(order);
+      const key = mode === 'services' && month && order.service_id
+        ? JSON.stringify([order.service_id, month]) : String(order.id);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(order);
+    }
+    return [...groups.values()].map(group => {
+      const sorted = [...group].sort((a,b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || String(b.id).localeCompare(String(a.id)));
+      const ref = sorted[0];
+      const metrics = orderBudgetMetrics(ref);
+      const amount = roundMoney(group.reduce((sum, order) => sum + number(order.total_amount), 0));
+      const lower = metrics.limitAmount;
+      const upper = metrics.sevenAmount;
+      // Keep the historical reference intact; the maximum comes from its stored amount.
+      const comparable = metrics.billing > 0 && lower > 0 && upper >= lower && (mode !== 'services' || Boolean(orderAccountingPeriodKey(ref) && ref.service_id));
+      const status = !comparable ? 'sin_configurar' : amount > upper ? 'sobre_7' : amount > lower ? 'sobre_limite' : 'dentro';
+      return { group, ref, amount, metrics, status, lowerPct: metrics.billing > 0 ? lower / metrics.billing * 100 : null, upperPct: metrics.billing > 0 ? upper / metrics.billing * 100 : null };
+    });
+  }
+
+  function renderOrdersBudgetSummary(filtered = filteredOrdersForView()) {
+    const panel = document.getElementById('ordersBudgetSummary');
+    if (!panel) return;
+    const mode = document.getElementById('ordersBudgetMode').value;
+    const selectedOnly = document.getElementById('ordersBudgetSelected').checked;
+    const source = selectedOnly ? filtered.filter(o => S.orderPdfSelected.has(o.id)) : filtered;
+    const rows = ordersBudgetSummaryRows(source, mode);
+    const cancelled = source.filter(o => o.status === 'cancelado').length;
+    const unit = mode === 'services' ? 'servicios/mes' : 'pedidos';
+    const total = rows.length;
+    const period = E.ordersAccountingFilter.value;
+    const periodLabel = period === '__none__' ? 'Sin mes asignado' : period ? formatAccountingPeriod(period) : 'Todos los meses';
+    document.getElementById('ordersBudgetScope').textContent = `${periodLabel} · ${total} ${unit} · ${selectedOnly ? 'Solo seleccionados dentro de los filtros' : 'Todos los pedidos filtrados'}${cancelled ? ` · ${cancelled} cancelados excluidos` : ''}`;
+    const evaluated = rows.filter(r => r.status !== 'sin_configurar');
+    const range = (key) => {
+      const values = [...new Set(evaluated.map(r => formatPercent(r[key])))];
+      return values.length === 1 ? values[0] : values.length > 1 ? 'variable' : 'sin datos';
+    };
+    const low = range('lowerPct'), high = range('upperPct');
+    const categories = [
+      ['dentro','Dentro del límite',`Hasta el límite operativo (${low})`,'success'],
+      ['sobre_limite','En alerta',`Sobre el operativo (${low}) y hasta el máximo (${high})`,'warning'],
+      ['sobre_7','Excedidos',`Por encima del máximo (${high})`,'danger'],
+      ['sin_configurar','Sin datos para evaluar','Sin referencia válida o sin mes en vista por servicio','secondary']
+    ];
+    const share = n => total ? n / total * 100 : 0;
+    const counts = Object.fromEntries(categories.map(([key]) => [key, rows.filter(r => r.status === key).length]));
+    const active = S.ordersBudgetCategory || '';
+    document.getElementById('ordersBudgetCards').innerHTML = categories.map(([key,title,description,color]) => `<button type="button" class="orders-budget-card is-${color}${active === key ? ' is-active' : ''}" data-orders-budget-category="${key}" aria-pressed="${active === key}"><span class="orders-budget-card-title">${eh(title)}</span><small>${eh(description)}</small><span class="orders-budget-card-value"><strong>${counts[key]}</strong><span>${eh(formatPercent(share(counts[key])))}</span></span><small>${eh(unit)} · del total</small></button>`).join('');
+    document.getElementById('ordersBudgetBar').innerHTML = categories.map(([key,,,color]) => `<span class="bg-${color}" style="width:${share(counts[key])}%"></span>`).join('');
+    document.getElementById('ordersBudgetNote').textContent = `Base: subtotal sin IVA. El porcentaje de cada grupo se calcula sobre el total mostrado (incluye sin datos). Igual al límite operativo cuenta dentro; igual al máximo no excede. ${mode === 'services' ? 'Se suman los pedidos filtrados de cada servicio y mes imputado; se usa la referencia del pedido más reciente de ese grupo. Los pedidos sin mes se muestran sin evaluar y por separado.' : 'Se usan los límites históricos de cada pedido, tal como en el control existente.'} Seleccioná una tarjeta para ver el detalle.`;
+    const detail = document.getElementById('ordersBudgetDetails');
+    detail.classList.toggle('d-none', !active);
+    if (!active) { detail.innerHTML = ''; return; }
+    const selectedRows = rows.filter(r => r.status === active);
+    const title = categories.find(c => c[0] === active)?.[1] || '';
+    detail.innerHTML = `<h3 class="section-title mb-2">${eh(title)} · ${selectedRows.length}</h3><div class="table-responsive orders-budget-detail-table"><table class="table table-sm align-middle mb-0"><thead><tr><th>Pedido / Servicio</th><th>Mes imputado</th><th>Subtotal</th><th>% facturación</th><th>Límite operativo</th><th>Máximo</th></tr></thead><tbody>${selectedRows.map(r => `<tr><td><strong>${eh(serviceById(r.ref.service_id)?.name || 'Servicio eliminado')}</strong><small class="d-block text-secondary">${eh(r.group.map(o => o.order_code || 'Pedido').join(' · '))}</small></td><td>${eh(formatAccountingPeriod(orderAccountingPeriodKey(r.ref)))}</td><td>${eh(formatCurrency(r.amount))}</td><td>${r.status === 'sin_configurar' ? '—' : eh(formatPercent(r.amount/r.metrics.billing*100))}</td><td>${r.status === 'sin_configurar' ? '—' : eh(formatPercent(r.lowerPct))}</td><td>${r.status === 'sin_configurar' ? '—' : eh(formatPercent(r.upperPct))}</td></tr>`).join('') || '<tr><td colspan="6" class="text-secondary">No hay registros en esta categoría.</td></tr>'}</tbody></table></div>`;
+  }
+
   function renderOrdersPdfToolbar(filtered = filteredOrdersForView()) {
+    renderOrdersBudgetSummary(filtered);
     if (!E.ordersPdfToolbar) return;
     const selectedOrders = S.orders.filter((order) => S.orderPdfSelected.has(order.id));
     const selectedCount = selectedOrders.length;

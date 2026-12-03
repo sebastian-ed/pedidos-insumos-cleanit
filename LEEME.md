@@ -71,3 +71,6 @@ Si al activar/desactivar insumos en **Administración → Servicios** aparece el
 La app ahora también valida contra `service_material_exclusions` que los cambios hayan quedado realmente persistidos. Si la RPC no actualiza la tabla, intenta una reparación directa y, si Supabase la bloquea por permisos/RLS, muestra un error explícito en lugar de un falso mensaje de éxito.
 
 Después de publicar esta versión, hacé `Ctrl + Shift + R`. Si usás la PWA, cerrala por completo y volvé a abrirla para tomar el nuevo service worker.
+
+## V17
+Resumen de cumplimiento en Pedidos. Ver NOVEDADES-V17.md. No requiere SQL adicional.
